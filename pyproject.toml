@@ -1,0 +1,46 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "pybind11>=2.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "pyoptrot1d"
+version = "1.0.0"
+description = "Certifiably optimal robust angular synchronization (1D rotation averaging on the circle)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Daniel Barath" },
+    { name = "Keisuke Tateno" },
+    { name = "Marc Pollefeys" },
+    { name = "Federico Tombari" },
+]
+keywords = ["rotation averaging", "angular synchronization", "branch and bound",
+            "robust estimation", "structure from motion", "SLAM"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.21"]
+
+[project.optional-dependencies]
+bench = ["scipy>=1.7", "matplotlib>=3.5"]
+test = ["pytest>=7", "scipy>=1.7"]
+
+[project.urls]
+Homepage = "https://github.com/danini/optimal-angular-synchronization"
+
+[tool.scikit-build]
+cmake.version = ">=3.18"
+cmake.build-type = "Release"
+wheel.packages = ["python/pyoptrot1d"]
+sdist.exclude = ["results", ".github"]
+
+[tool.scikit-build.cmake.define]
+OPTROT1D_BUILD_PYTHON = "ON"
+OPTROT1D_BUILD_EXAMPLES = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,10 @@
+build/
+_skbuild/
+dist/
+*.egg-info/
+__pycache__/
+*.so
+*.pyd
+.pytest_cache/
+results/
+.venv/
