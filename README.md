@@ -12,10 +12,8 @@ SLAM and in-plane alignment in cryo-EM.
 
 The solver discretises the circle, formulates the maximum-consensus problem as a
 pairwise MRF and solves it by **branch-and-bound** with ICM-guided label pruning
-and a node-constrained upper bound. When the search closes the optimality gap,
-the bin-level solution comes with a **certificate of global optimality**. Binary
-graph cuts then refine the bins to sub-degree resolution and IRLS polishes the
-angles on the recovered inliers.
+and a node-constrained upper bound. Binary graph cuts then refine the bins to
+sub-degree resolution and IRLS polishes the angles on the recovered inliers.
 
 The repository contains
 
@@ -57,7 +55,7 @@ python -m pip install ".[bench,test]"     # adds SciPy, Matplotlib, pytest
 Check the installation:
 
 ```bash
-python -m pytest -q                       # 8 tests, a few seconds
+python -m pytest -q                       # 10 tests, a few seconds
 python examples/quickstart.py
 ```
 
@@ -92,7 +90,6 @@ result = pyoptrot1d.solve(num_nodes=4, edges=edges, rel_angles=rel_angles)
 
 print(np.rad2deg(result.angles))   # ≈ [0, 30, 75, 135], up to a global rotation
 print(result.inlier_mask)          # [ True  True  True  True  True False]
-print(result.certified, result.gap)
 ```
 
 A larger example with a ground-truth comparison, `examples/quickstart.py`, solves
@@ -103,8 +100,7 @@ $ python examples/quickstart.py
 edges: 1225  (outliers: 735)
 angular error: median 0.30 deg, max 1.00 deg
 inlier precision 0.870, recall 1.000
-certified: False  (gap 0.1315)
-runtime: 11.54 s
+runtime: 10.75 s
 ```
 
 ---
@@ -125,7 +121,7 @@ runtime: 11.54 s
 | `bnb_time_budget_s` | `10.0` | wall-clock budget of branch-and-bound |
 | `bnb_max_nodes` | `5_000_000` | node budget of branch-and-bound |
 | `num_threads` | `0` | threads for branch-and-bound and the graph-cut stage; `0` uses the OpenMP default (`OMP_NUM_THREADS`, else all cores) |
-| `skip_bnb` | `False` | skip branch-and-bound (faster, no certificate unless the ICM/TRW-S gap is already closed) |
+| `skip_bnb` | `False` | skip branch-and-bound (faster) and keep the multi-start ICM / TRW-S labelling |
 | `use_irls` | `True` | polish the angles with L1-ADMM + Geman–McClure IRLS on the inliers |
 | `verbose` | `False` | print per-stage progress |
 
@@ -136,25 +132,15 @@ runtime: 11.54 s
 | `angles` | `(N,)` float | estimated angles in [0, 2π), up to a global rotation (node 0 anchors the gauge) |
 | `inlier_mask` | `(E,)` bool | edges whose residual is below `classification_threshold_deg` |
 | `edge_residuals` | `(E,)` float | circular residual of every edge (radians) |
-| `certified` | bool | `True` if the bin-level MRF labelling was certified optimal (see *Certificates* below) |
-| `gap` | float | relative gap between the returned energy and the best upper bound found; 0 when branch-and-bound finished |
 | `energy` | float | MRF energy of the returned labelling |
 | `timing` | dict | per-stage times in ms (`icm_ms`, `bnb_ms`, `graphcut_ms`, `irls_ms`, `total_ms`) and `bnb_nodes` |
 
-**Certificates.** The certificate concerns the discretised (bin-level) consensus
-MRF; see the paper for how it relates to the continuous problem. The solver
-first runs multi-start ICM (primal) and TRW-S (dual). The labelling is certified
-right away if it satisfies TRW-S tree agreement or if the primal–dual gap is
-below 0.5 %; otherwise branch-and-bound searches for a proof. A finished search
-proves the labelling optimal among all labellings that keep every node within
-its ICM-pruned candidate set F_i (Sec. 3.3 of the paper); labels pruned from F_i
-are not covered. Branch-and-bound also certifies when its root bound is within
-0.5 % of the incumbent (no search), or within 1 % after the search. If its
-budget runs out, the best solution found is returned with `certified=False` and
-the remaining `gap`, measured against the best bound over the part of the tree
-not yet searched; raise `bnb_time_budget_s` / `bnb_max_nodes` to search longer.
-A certificate from TRW-S tree agreement or a gap tolerance can come with a
-positive `gap`.
+**Branch-and-bound budget.** The solver first runs multi-start ICM and TRW-S on
+the discretised MRF and skips branch-and-bound when their primal–dual gap is
+below 0.5 % or TRW-S reports arc consistency. Otherwise branch-and-bound
+searches the ICM-pruned candidate labels within `bnb_time_budget_s` and
+`bnb_max_nodes`; when the budget runs out, the best labelling found so far is
+refined. The defaults (10 s, 5·10⁶ nodes) are the settings stated in the paper.
 
 **Baseline.** `pyoptrot1d.solve_irls_only(num_nodes, edges, rel_angles, sigma_deg=5.0)`
 runs L1-ADMM + Geman–McClure IRLS on all edges (the ℓ₁-IRLS baseline).
@@ -188,7 +174,7 @@ The engine is header-only (Eigen required, OpenMP optional):
 std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}, {0, 2}};
 std::vector<double> rel_angles = {0.1, 0.2, 0.3};        // radians
 RotAvg1DResult res = solve_1d_rotation_averaging(3, edges, rel_angles);
-// res.angles (map node -> angle), res.inlier_mask, res.certified, res.gap
+// res.angles (map node -> angle), res.inlier_mask, res.edge_errors
 ```
 
 Build the full example with

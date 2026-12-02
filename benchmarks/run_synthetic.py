@@ -1,4 +1,4 @@
-"""Synthetic evaluation: our certified solver vs. baselines (Fig. 2 of the paper).
+"""Synthetic evaluation: our solver vs. baselines (Fig. 2 of the paper).
 
 Three sweeps on three graph topologies (N = 50 nodes by default):
 

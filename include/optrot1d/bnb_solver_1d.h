@@ -28,10 +28,9 @@
  *    there are several open subproblems per thread; the subtrees are then
  *    searched in parallel, sharing the incumbent for pruning.
  *
- * A completed search proves the incumbent optimal among all labelings with
- * l_i in F_i, the ICM-pruned feasible sets (Theorem 4 of the paper); labels
- * pruned from F_i are not covered. If the budget runs out, the reported gap
- * is measured against max(incumbent, largest bound among the open nodes).
+ * The search covers the labelings with l_i in F_i, the ICM-pruned feasible
+ * sets; labels pruned from F_i are not searched. If the time or node budget
+ * runs out, the best labeling found so far is returned.
  */
 
 namespace bnb {
@@ -39,9 +38,7 @@ namespace bnb {
 struct BnBResult {
     std::unordered_map<int, int> assignment;
     double energy;
-    bool certified_optimal;
     long long nodes_explored;
-    double final_gap = 0;  // relative gap vs tightest node-constrained bound
 };
 
 class BnBSolver {
@@ -66,7 +63,6 @@ public:
                      double init_energy = -1e300,
                      const std::unordered_map<int, int>* init_assignment = nullptr) {
         BnBResult result;
-        result.certified_optimal = false;
         result.nodes_explored = 0;
 
         if (init_assignment) {
@@ -117,15 +113,13 @@ public:
                       << std::endl;
         }
 
-        // If already certified by tight bound, skip BnB
+        // Root bound already within 0.5% of the incumbent: skip the search.
         if (tight_gap < 0.005) {
             result.assignment = best_assignment_;
             result.energy = best_primal_.load();
-            result.certified_optimal = true;
             result.nodes_explored = 0;
-            result.final_gap = std::max(0.0, tight_gap);
             if (verbose_)
-                std::cout << "  BnB: certified by node-bound (no search)" << std::endl;
+                std::cout << "  BnB: root bound within 0.5% of the incumbent, no search" << std::endl;
             return result;
         }
 
@@ -138,23 +132,16 @@ public:
         result.energy = best_primal_.load();
         result.nodes_explored = nodes_explored_.load();
 
-        // Every labeling in prod F_i scores at most max(incumbent, open_ub):
-        // explored and pruned subtrees cannot beat the incumbent. The root
-        // bound is valid too, so keep the smaller of the two.
-        bool search_complete = open_ub == -std::numeric_limits<double>::infinity();
-        double ub = std::min(node_ub, std::max(result.energy, open_ub));
-        double final_gap = (ub - result.energy) / std::max(1.0, ub);
-        // Certified if the search finished, or if the root-bound gap is below
-        // 1% (a tolerance rule that is not part of the paper's Algorithm 1).
-        double root_gap = (node_ub - result.energy) / std::max(1.0, node_ub);
-        result.certified_optimal = search_complete || (root_gap < 0.01);
-        result.final_gap = std::max(0.0, final_gap);
-
         if (verbose_) {
+            // Diagnostics only. Every labeling in prod F_i scores at most
+            // max(incumbent, open_ub), and the root bound holds as well.
+            bool search_complete = open_ub == -std::numeric_limits<double>::infinity();
+            double ub = std::min(node_ub, std::max(result.energy, open_ub));
+            double gap = std::max(0.0, (ub - result.energy) / std::max(1.0, ub));
             std::cout << "  BnB done: energy=" << result.energy
                       << " nodes=" << result.nodes_explored
-                      << " gap=" << std::fixed << std::setprecision(4) << final_gap
-                      << (result.certified_optimal ? " CERTIFIED" : "")
+                      << " gap=" << std::fixed << std::setprecision(4) << gap
+                      << (search_complete ? " (search finished)" : " (budget exhausted)")
                       << std::endl;
         }
 

@@ -4,9 +4,8 @@ Given a graph with N nodes and noisy relative angles
 ``rel_angles[k] ~ theta[j] - theta[i] (mod 2*pi)`` on its edges ``(i, j)``,
 :func:`solve` recovers the absolute angles ``theta`` while rejecting
 gross outliers. The C++ engine discretises the circle, solves a
-max-consensus MRF with branch-and-bound (returning a certificate of
-bin-level global optimality when it closes the gap), refines the angles
-with binary graph cuts and polishes them with IRLS on the inliers.
+max-consensus MRF with branch-and-bound, refines the angles with binary
+graph cuts and polishes them with IRLS on the inliers.
 
 Example
 -------
@@ -43,18 +42,6 @@ class Result:
         Edges classified as inliers (residual < classification threshold).
     edge_residuals : (E,) float array
         Circular residual |rel_angle - (theta_j - theta_i)| of every edge, radians.
-    certified : bool
-        True if the bin-level MRF labelling was certified optimal: by TRW-S
-        tree agreement, by a primal-dual gap below 0.5%, or by
-        branch-and-bound. A finished search proves optimality among the
-        labellings that keep every node within its ICM-pruned candidate set;
-        branch-and-bound also certifies when its root bound is within 0.5% of
-        the incumbent (no search) or within 1% after the search.
-    gap : float
-        Relative gap between the returned energy and the best upper bound
-        found: 0 when branch-and-bound finished; if its budget ran out, the
-        bound covers the part of the tree not yet searched. A certificate from
-        tree agreement or a gap tolerance can come with a positive ``gap``.
     energy : float
         MRF energy of the returned bin labelling.
     timing : dict
@@ -64,8 +51,6 @@ class Result:
     angles: np.ndarray
     inlier_mask: np.ndarray
     edge_residuals: np.ndarray
-    certified: bool
-    gap: float
     energy: float
     timing: Dict[str, float] = field(default_factory=dict)
 
@@ -97,11 +82,8 @@ def _to_result(num_nodes, out):
         angles=np.mod(angles, 2 * np.pi),
         inlier_mask=np.asarray(mask, dtype=bool),
         edge_residuals=np.asarray(errors, dtype=np.float64),
-        certified=bool(info.get("certified", False)),
-        gap=float(info.get("gap", 0.0)),
         energy=float(info.get("energy", 0.0)),
-        timing={k: v for k, v in info.items()
-                if k not in ("certified", "gap", "energy")},
+        timing={k: v for k, v in info.items() if k != "energy"},
     )
 
 
@@ -122,7 +104,7 @@ def solve(
     bridge_components: bool = True,
     verbose: bool = False,
 ) -> Result:
-    """Robust angular synchronization with a certified discrete stage.
+    """Robust angular synchronization (1D rotation averaging).
 
     Parameters
     ----------
@@ -152,8 +134,7 @@ def solve(
         Gaussian kernel width in degrees; negative means sigma = tau.
     bnb_time_budget_s, bnb_max_nodes : float, int
         Budget of the branch-and-bound search. If it runs out, the best
-        solution is returned with ``certified=False`` and its ``gap``.
-        Throughput grows with ``num_threads``, so with many threads the
+        labelling found so far is used. Throughput grows with ``num_threads``, so with many threads the
         node budget can run out well before the time budget.
     num_threads : int
         Threads for the parallel stages (branch-and-bound and the graph-cut
@@ -161,8 +142,8 @@ def solve(
         ``OMP_NUM_THREADS`` if set, else all cores. Ignored when the package
         was built without OpenMP.
     skip_bnb : bool
-        Skip branch-and-bound (faster, no certificate unless the
-        ICM/TRW-S gap is already closed).
+        Skip branch-and-bound (faster) and keep the multi-start ICM / TRW-S
+        labelling.
     use_irls : bool
         Polish the angles with L1-ADMM + Geman-McClure IRLS on the inliers.
     bridge_components : bool

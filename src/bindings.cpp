@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Daniel Barath
 //
-// pybind11 bindings for the certified 1D rotation-averaging engine.
+// pybind11 bindings for the 1D rotation-averaging engine.
 // The user-facing Python API lives in python/pyoptrot1d/__init__.py.
 
 #include <pybind11/pybind11.h>
@@ -35,8 +35,6 @@ py::tuple to_python(const RotAvg1DResult& result) {
                        result.time_irls_ms;
     info["energy"] = result.energy;
     info["num_levels"] = result.num_levels_solved;
-    info["certified"] = result.certified;
-    info["gap"] = result.gap;
     info["bnb_nodes"] = result.bnb_nodes;
 
     return py::make_tuple(angles, mask, errors, info);

@@ -30,10 +30,10 @@
  *   1. Discretize [0, 2*pi) into K bins and build a pairwise MRF with a
  *      truncated Gaussian consensus potential. Multi-start ICM gives a strong
  *      primal; TRW-S gives a dual bound. If the gap is below tolerance the
- *      bin-level labelling is already certified.
+ *      ICM / TRW-S labelling is kept.
  *   2. Otherwise, branch-and-bound with ICM-guided label pruning and the
- *      node-constrained upper bound closes the gap (certificate) within a
- *      time / node budget; the remaining gap is reported if the budget runs out.
+ *      node-constrained upper bound searches for a better labelling within a
+ *      time / node budget.
  *   3. Coarse-to-fine binary graph-cut refinement: L levels of binary
  *      subdivision inside the selected bins (exact when supermodular).
  *   4. Classify inliers and refine with circular L1-ADMM + Geman-McClure IRLS
@@ -51,8 +51,6 @@ struct RotAvg1DResult {
     double time_irls_ms = 0;
     double energy = 0;
     int num_levels_solved = 0;
-    bool certified = false;
-    double gap = 0;
     long long bnb_nodes = 0;
 };
 
@@ -286,7 +284,8 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     //
     // ICM with random restarts finds best integer solution.
     // TRW-S unnormalized pass computes tight LP dual upper bound.
-    // When primal == dual → CERTIFIED GLOBALLY OPTIMAL.
+    // If the primal-dual gap is below 0.5% or TRW-S reports arc consistency,
+    // branch-and-bound is skipped.
     // ================================================================
     auto t0 = Clock::now();
 
@@ -349,31 +348,28 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
         dual = trws_result.dual;
 
     double gap = (dual - primal) / std::max(1.0, dual);
-    bool certified = (gap < 0.005) || (trws_result.arc_inconsistent_edges == 0);
+    bool gap_closed = (gap < 0.005) || (trws_result.arc_inconsistent_edges == 0);
 
     result.time_icm_ms = std::chrono::duration<double, std::milli>(
         Clock::now() - t0).count();
     result.energy = primal;
-    result.certified = certified;
-    result.gap = gap;
 
     if (verbose) {
         std::cout << "  Primal=" << std::fixed << std::setprecision(2) << primal
                   << " Dual=" << dual
                   << " Gap=" << std::setprecision(4) << gap
-                  << (certified ? " CERTIFIED" : "")
+                  << (gap_closed ? " (BnB skipped)" : "")
                   << " (TRW-S dual=" << trws_result.dual << ")"
                   << " (" << result.time_icm_ms << " ms)" << std::endl;
     }
 
-    // If not certified, run BnB to close the gap
-    if (!certified && !skip_bnb) {
+    // Otherwise, run BnB to improve the labelling
+    if (!gap_closed && !skip_bnb) {
         auto t_bnb = Clock::now();
         bnb::BnBSolver bnb_solver(N, K, pairs, rel_angles,
             search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads);
         // Budget: bnb_time_budget_s wall-clock time, bnb_max_nodes nodes.
-        // Warm-start BnB with the Phase-1 incumbent so the reported gap is
-        // measured against the best known primal, not BnB's internal restart.
+        // Warm-start BnB with the Phase-1 incumbent (best of ICM and TRW-S).
         auto bnb_result = bnb_solver.solve(num_restarts, bnb_max_nodes,
                                            bnb_time_budget_s,
                                            primal, &best_assignment);
@@ -382,22 +378,16 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
             primal = bnb_result.energy;
             best_assignment = bnb_result.assignment;
         }
-        certified = bnb_result.certified_optimal;
 
         double bnb_ms = std::chrono::duration<double, std::milli>(
             Clock::now() - t_bnb).count();
         result.time_bnb_ms = bnb_ms;
         result.energy = primal;
-        result.certified = certified;
-        // 0 when the search finished; the remaining gap otherwise (also when a
-        // tolerance rule certified the result).
-        result.gap = bnb_result.final_gap;
         result.bnb_nodes = bnb_result.nodes_explored;
 
         if (verbose) {
             std::cout << "  BnB: energy=" << primal
                       << " nodes=" << bnb_result.nodes_explored
-                      << (certified ? " CERTIFIED" : "")
                       << " (" << bnb_ms << " ms)" << std::endl;
         }
     }

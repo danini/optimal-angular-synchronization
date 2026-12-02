@@ -49,7 +49,6 @@ int main() {
         double d = std::fmod(std::abs((res.angles[i] - res.angles[0]) - theta[i]), kTwoPi);
         max_err = std::max(max_err, std::min(d, kTwoPi - d) * 180.0 / M_PI);
     }
-    std::printf("certified: %s, gap %.4f, max error %.2f deg\n",
-                res.certified ? "yes" : "no", res.gap, max_err);
+    std::printf("max error %.2f deg\n", max_err);
     return 0;
 }
