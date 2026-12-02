@@ -118,11 +118,13 @@ runtime: 11.54 s
 | `num_nodes` | — | number of nodes N |
 | `edges` | — | sequence of `(i, j)` with 0 ≤ i, j < N |
 | `rel_angles` | — | measured θ_j − θ_i in radians (any range; wrapped to [0, 2π)) |
-| `inlier_threshold_deg` | `5.0` | inlier threshold τ of the consensus objective; also sets the grid (K = 64 bins for τ = 5°) and the kernel width σ = τ |
-| `num_levels` | `12` | total resolution levels (log₂K coarse + binary refinements); 12 → 360°/2¹² ≈ 0.09° |
+| `inlier_threshold_deg` | `5.0` | inlier threshold τ of the consensus objective; also sets the kernel width σ = τ |
+| `num_bins` | `64` | grid size K (power of two ≥ 8), independent of τ; bin width α = 360°/K. Warns if τ + α > max(α, 3σ) (Proposition 1) |
+| `num_levels` | `12` | total resolution levels (log₂K coarse + binary refinements); final resolution 360°/2^`num_levels` for any K (12 → 0.09°) |
 | `classification_threshold_deg` | `20.0` | residual cutoff for the returned inlier mask and the IRLS inlier set |
 | `bnb_time_budget_s` | `10.0` | wall-clock budget of branch-and-bound |
 | `bnb_max_nodes` | `5_000_000` | node budget of branch-and-bound |
+| `num_threads` | `0` | threads for branch-and-bound and the graph-cut stage; `0` uses the OpenMP default (`OMP_NUM_THREADS`, else all cores) |
 | `skip_bnb` | `False` | skip branch-and-bound (faster, no certificate unless the ICM/TRW-S gap is already closed) |
 | `use_irls` | `True` | polish the angles with L1-ADMM + Geman–McClure IRLS on the inliers |
 | `verbose` | `False` | print per-stage progress |
@@ -134,8 +136,8 @@ runtime: 11.54 s
 | `angles` | `(N,)` float | estimated angles in [0, 2π), up to a global rotation (node 0 anchors the gauge) |
 | `inlier_mask` | `(E,)` bool | edges whose residual is below `classification_threshold_deg` |
 | `edge_residuals` | `(E,)` float | circular residual of every edge (radians) |
-| `certified` | bool | `True` if the bin-level MRF labelling was proven globally optimal |
-| `gap` | float | relative gap between the returned energy and the best upper bound found |
+| `certified` | bool | `True` if the bin-level MRF labelling was certified optimal (see *Certificates* below) |
+| `gap` | float | relative gap between the returned energy and the best upper bound found; 0 when branch-and-bound finished |
 | `energy` | float | MRF energy of the returned labelling |
 | `timing` | dict | per-stage times in ms (`icm_ms`, `bnb_ms`, `graphcut_ms`, `irls_ms`, `total_ms`) and `bnb_nodes` |
 
@@ -143,11 +145,16 @@ runtime: 11.54 s
 MRF; see the paper for how it relates to the continuous problem. The solver
 first runs multi-start ICM (primal) and TRW-S (dual). The labelling is certified
 right away if it satisfies TRW-S tree agreement or if the primal–dual gap is
-below 0.5 %; otherwise branch-and-bound searches for a proof. If its budget runs
-out, the best solution found is returned with `certified=False` and the remaining
-`gap`; raise `bnb_time_budget_s` / `bnb_max_nodes` to search longer. A
-tree-agreement certificate can come with a positive `gap`, because the dual
-bound itself need not have converged.
+below 0.5 %; otherwise branch-and-bound searches for a proof. A finished search
+proves the labelling optimal among all labellings that keep every node within
+its ICM-pruned candidate set F_i (Sec. 3.3 of the paper); labels pruned from F_i
+are not covered. Branch-and-bound also certifies when its root bound is within
+0.5 % of the incumbent (no search), or within 1 % after the search. If its
+budget runs out, the best solution found is returned with `certified=False` and
+the remaining `gap`, measured against the best bound over the part of the tree
+not yet searched; raise `bnb_time_budget_s` / `bnb_max_nodes` to search longer.
+A certificate from TRW-S tree agreement or a gap tolerance can come with a
+positive `gap`.
 
 **Baseline.** `pyoptrot1d.solve_irls_only(num_nodes, edges, rel_angles, sigma_deg=5.0)`
 runs L1-ADMM + Geman–McClure IRLS on all edges (the ℓ₁-IRLS baseline).

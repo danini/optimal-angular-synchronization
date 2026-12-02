@@ -62,7 +62,8 @@ PYBIND11_MODULE(_core, m) {
            bool skip_bnb,
            int initial_bits_override,
            double bnb_time_budget_s,
-           long long bnb_max_nodes) {
+           long long bnb_max_nodes,
+           int num_threads) {
             RotAvg1DResult result;
             {
                 py::gil_scoped_release release;
@@ -70,7 +71,8 @@ PYBIND11_MODULE(_core, m) {
                     num_nodes, edges, rel_angles, inlier_threshold_deg,
                     num_levels, sigma_deg, classification_threshold_deg,
                     bridge_components, use_irls, use_l1, verbose, skip_bnb,
-                    initial_bits_override, bnb_time_budget_s, bnb_max_nodes);
+                    initial_bits_override, bnb_time_budget_s, bnb_max_nodes,
+                    num_threads);
             }
             return to_python(result);
         },
@@ -89,6 +91,7 @@ PYBIND11_MODULE(_core, m) {
         py::arg("initial_bits_override") = -1,
         py::arg("bnb_time_budget_s") = 10.0,
         py::arg("bnb_max_nodes") = 5000000LL,
+        py::arg("num_threads") = 0,
         "Low-level solver. Returns (angles_dict, inlier_mask, edge_errors, info).");
 
     m.def("solve_1d_irls_only",

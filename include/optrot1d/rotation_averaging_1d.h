@@ -217,8 +217,9 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     const std::vector<double>& rel_angles,
     double inlier_threshold_deg = 5.0,
     int num_levels = 12,
-    // Three decoupled knobs; a negative / zero value means "auto":
-    //   initial_bits_override: if > 0, K = 2^initial_bits_override (coarse grid)
+    // Three decoupled knobs; a negative / zero value means "default":
+    //   initial_bits_override: if > 0, K = 2^initial_bits_override (coarse
+    //                          grid); default K = 64, independent of tau
     //   sigma_deg:             Gaussian kernel std in degrees (auto = inlier_threshold_deg)
     //   classification_threshold_deg: inlier/outlier cutoff for the returned mask
     //                          (auto = 3 * inlier_threshold_deg)
@@ -231,7 +232,10 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     bool skip_bnb = false,
     int initial_bits_override = -1,
     double bnb_time_budget_s = 10.0,
-    long long bnb_max_nodes = 5000000)
+    long long bnb_max_nodes = 5000000,
+    // Threads for the parallel stages (branch-and-bound, graph-cut
+    // potentials); <= 0 uses the OpenMP default (OMP_NUM_THREADS, else all cores).
+    int num_threads = 0)
 {
     using Clock = std::chrono::high_resolution_clock;
     RotAvg1DResult result;
@@ -247,16 +251,11 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     int N = camera_number;
     int E = pairs.size();
 
-    // #1 GRID SIZE (independent):
-    // If initial_bits_override is provided (>0), use it directly. Otherwise
-    // fall back to the "bin_width ~ 2*tau" heuristic.
-    int initial_bits;
-    if (initial_bits_override > 0) {
-        initial_bits = initial_bits_override;
-    } else {
-        initial_bits = std::max(3, (int)std::ceil(
-            std::log2(2.0 * M_PI / (2.0 * inlier_threshold_rad))));
-    }
+    // #1 GRID SIZE (independent of the threshold):
+    // K = 2^initial_bits_override if given (>0), otherwise the paper's
+    // default K = 64. Proposition 1 (no inlier loses its weight) needs
+    // tau + bin_width <= search_rad, i.e. bin_width <= 2 tau for sigma = tau.
+    int initial_bits = initial_bits_override > 0 ? initial_bits_override : 6;
     int K = 1 << initial_bits;
     double bin_width = 2.0 * M_PI / K;
     double voxel_radius = bin_width / 2.0;
@@ -371,7 +370,7 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     if (!certified && !skip_bnb) {
         auto t_bnb = Clock::now();
         bnb::BnBSolver bnb_solver(N, K, pairs, rel_angles,
-            search_rad, sigma_rad, 0, fixed_bin, verbose);
+            search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads);
         // Budget: bnb_time_budget_s wall-clock time, bnb_max_nodes nodes.
         // Warm-start BnB with the Phase-1 incumbent so the reported gap is
         // measured against the best known primal, not BnB's internal restart.
@@ -390,7 +389,9 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
         result.time_bnb_ms = bnb_ms;
         result.energy = primal;
         result.certified = certified;
-        result.gap = certified ? 0.0 : bnb_result.final_gap;
+        // 0 when the search finished; the remaining gap otherwise (also when a
+        // tolerance rule certified the result).
+        result.gap = bnb_result.final_gap;
         result.bnb_nodes = bnb_result.nodes_explored;
 
         if (verbose) {
@@ -431,7 +432,8 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
             std::vector<std::array<double, 4>> pairwise(E);
 
             #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic)
+            #pragma omp parallel for schedule(dynamic) \
+                num_threads(num_threads > 0 ? num_threads : omp_get_max_threads())
             #endif
             for (int k = 0; k < E; k++) {
                 int i = pairs[k].first;

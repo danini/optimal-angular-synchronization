@@ -51,3 +51,26 @@ def test_input_validation():
         pyoptrot1d.solve(3, [(0, 1), (1, 2)], [0.1])
     with pytest.raises(ValueError):
         pyoptrot1d.solve(3, [(1, 1)], [0.1])
+
+
+def test_grid_size_is_independent_of_threshold():
+    p = generate_problem(20, "full", noise_deg=1.0, outlier_ratio=0.3, seed=4)
+    for num_bins in (64, 128):
+        res = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_bins=num_bins)
+        assert np.median(rotation_errors_deg(res.angles, p.gt_angles)) < 1.0
+    with pytest.raises(ValueError):
+        pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_bins=48)
+    with pytest.warns(UserWarning):   # alpha = 11.25 deg > 2 tau = 10 deg
+        pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_bins=32)
+    with pytest.warns(UserWarning):   # alpha = 5.6 deg > 2 tau = 4 deg
+        pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, inlier_threshold_deg=2.0)
+
+
+def test_thread_count_does_not_change_the_optimum():
+    # BnB has to search on this instance (tens of thousands of nodes).
+    p = generate_problem(20, "sparse", noise_deg=2.0, outlier_ratio=0.6, seed=0)
+    one = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_threads=1)
+    many = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_threads=8)
+    assert one.timing["bnb_nodes"] > 0
+    assert one.certified and many.certified
+    assert abs(one.energy - many.energy) < 1e-9

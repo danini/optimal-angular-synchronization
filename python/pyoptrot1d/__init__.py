@@ -17,6 +17,7 @@ Example
 >>> np.rad2deg(res.angles - res.angles[0]) % 360   # ~ [0, 10, 30]
 """
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Dict, Sequence, Tuple
 
@@ -43,14 +44,17 @@ class Result:
     edge_residuals : (E,) float array
         Circular residual |rel_angle - (theta_j - theta_i)| of every edge, radians.
     certified : bool
-        True if the bin-level MRF labelling was proven globally optimal, by
-        TRW-S tree agreement, by a primal-dual gap below 0.5%, or by a
-        branch-and-bound search that finished within its budget.
+        True if the bin-level MRF labelling was certified optimal: by TRW-S
+        tree agreement, by a primal-dual gap below 0.5%, or by
+        branch-and-bound. A finished search proves optimality among the
+        labellings that keep every node within its ICM-pruned candidate set;
+        branch-and-bound also certifies when its root bound is within 0.5% of
+        the incumbent (no search) or within 1% after the search.
     gap : float
         Relative gap between the returned energy and the best upper bound
-        found. When the certificate comes from tree agreement this bound
-        may be loose, so ``gap`` can stay positive although ``certified``
-        is True.
+        found: 0 when branch-and-bound finished; if its budget ran out, the
+        bound covers the part of the tree not yet searched. A certificate from
+        tree agreement or a gap tolerance can come with a positive ``gap``.
     energy : float
         MRF energy of the returned bin labelling.
     timing : dict
@@ -106,11 +110,13 @@ def solve(
     edges: Sequence[Tuple[int, int]],
     rel_angles: Sequence[float],
     inlier_threshold_deg: float = 5.0,
+    num_bins: int = 64,
     num_levels: int = 12,
     classification_threshold_deg: float = 20.0,
     sigma_deg: float = -1.0,
     bnb_time_budget_s: float = 10.0,
     bnb_max_nodes: int = 5_000_000,
+    num_threads: int = 0,
     skip_bnb: bool = False,
     use_irls: bool = True,
     bridge_components: bool = True,
@@ -127,12 +133,19 @@ def solve(
     rel_angles : sequence of float
         Measured relative angles theta_j - theta_i in radians (any range).
     inlier_threshold_deg : float
-        Inlier threshold tau of the consensus objective. Also sets the grid
-        (K = 2^ceil(log2(180 / tau)) bins, i.e. K=64 for tau=5) and the
+        Inlier threshold tau of the consensus objective. Also sets the
         kernel width sigma = tau unless ``sigma_deg`` is given.
+    num_bins : int
+        Number of bins K of the discretised circle (a power of two, >= 8),
+        independent of the threshold; bin width alpha = 360 / K deg. Every
+        continuous inlier keeps a positive weight when tau + alpha <= r =
+        max(alpha, 3 sigma) (Proposition 1 of the paper; alpha <= 2 tau for
+        sigma = tau); a warning is issued otherwise. Memory and the cost of
+        each branch-and-bound node grow as |E| K^2.
     num_levels : int
         Total resolution levels: log2(K) coarse bits plus binary graph-cut
-        refinements (12 gives a final resolution of 360 / 2^12 deg).
+        refinements, so the final resolution is 360 / 2^num_levels deg
+        whatever K is (12 gives 0.09 deg; with K=64 that is 6 refinements).
     classification_threshold_deg : float
         Residual cutoff for the returned inlier mask (and the IRLS inlier set).
     sigma_deg : float
@@ -140,6 +153,13 @@ def solve(
     bnb_time_budget_s, bnb_max_nodes : float, int
         Budget of the branch-and-bound search. If it runs out, the best
         solution is returned with ``certified=False`` and its ``gap``.
+        Throughput grows with ``num_threads``, so with many threads the
+        node budget can run out well before the time budget.
+    num_threads : int
+        Threads for the parallel stages (branch-and-bound and the graph-cut
+        potentials). 0 (or negative) uses the OpenMP default:
+        ``OMP_NUM_THREADS`` if set, else all cores. Ignored when the package
+        was built without OpenMP.
     skip_bnb : bool
         Skip branch-and-bound (faster, no certificate unless the
         ICM/TRW-S gap is already closed).
@@ -151,6 +171,17 @@ def solve(
         Print per-stage progress from the C++ engine.
     """
     n, pairs, rel = _prepare(num_nodes, edges, rel_angles)
+    num_bins = int(num_bins)
+    if num_bins < 8 or num_bins & (num_bins - 1):
+        raise ValueError(f"num_bins must be a power of two >= 8, got {num_bins}")
+    alpha = 360.0 / num_bins
+    sigma = sigma_deg if sigma_deg > 0 else inlier_threshold_deg
+    if inlier_threshold_deg + alpha > max(alpha, 3.0 * sigma):
+        warnings.warn(
+            f"grid too coarse for the threshold: bin width {alpha:.3g} deg with "
+            f"tau={inlier_threshold_deg:.3g} deg and sigma={sigma:.3g} deg violates "
+            f"tau + alpha <= max(alpha, 3 sigma), so some inlier edges may get zero "
+            f"weight; increase num_bins", stacklevel=2)
     out = _solve(n, pairs, rel,
                  inlier_threshold_deg=inlier_threshold_deg,
                  num_levels=num_levels,
@@ -161,9 +192,10 @@ def solve(
                  use_l1=True,
                  verbose=verbose,
                  skip_bnb=skip_bnb,
-                 initial_bits_override=-1,
+                 initial_bits_override=num_bins.bit_length() - 1,
                  bnb_time_budget_s=bnb_time_budget_s,
-                 bnb_max_nodes=bnb_max_nodes)
+                 bnb_max_nodes=bnb_max_nodes,
+                 num_threads=num_threads)
     return _to_result(n, out)
 
 

@@ -12,6 +12,8 @@
 #include <iostream>
 #include <numeric>
 #include <atomic>
+#include <iomanip>
+#include <limits>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -22,9 +24,14 @@
  * Key optimizations:
  * 1. ICM-GUIDED LABEL PRUNING: branching factor K (~64) → ~3-5.
  * 2. NODE-CONSTRAINED BOUND: orders of magnitude tighter than per-edge.
- * 3. PARALLEL TOP-LEVEL BRANCHING: first branching level explored in parallel.
+ * 3. PARALLEL FRONTIER: the top of the tree is expanded breadth-first until
+ *    there are several open subproblems per thread; the subtrees are then
+ *    searched in parallel, sharing the incumbent for pruning.
  *
- * Terminates with PROVEN globally optimal solution.
+ * A completed search proves the incumbent optimal among all labelings with
+ * l_i in F_i, the ICM-pruned feasible sets (Theorem 4 of the paper); labels
+ * pruned from F_i are not covered. If the budget runs out, the reported gap
+ * is measured against max(incumbent, largest bound among the open nodes).
  */
 
 namespace bnb {
@@ -33,7 +40,7 @@ struct BnBResult {
     std::unordered_map<int, int> assignment;
     double energy;
     bool certified_optimal;
-    int nodes_explored;
+    long long nodes_explored;
     double final_gap = 0;  // relative gap vs tightest node-constrained bound
 };
 
@@ -45,9 +52,10 @@ public:
         const std::vector<double>& rel_angles,
         double search_rad, double sigma_rad,
         int fixed_camera = 0, int fixed_bin = 0,
-        bool verbose = true)
+        bool verbose = true,
+        int num_threads = 0)  // <= 0: OpenMP default (OMP_NUM_THREADS, else all cores)
         : N_(N), K_(K), fixed_cam_(fixed_camera), fixed_bin_(fixed_bin),
-          verbose_(verbose), pairs_(pairs)
+          verbose_(verbose), num_threads_(num_threads), pairs_(pairs)
     {
         precompute(rel_angles, search_rad, sigma_rad);
         compute_feasible_labels();
@@ -61,19 +69,18 @@ public:
         result.certified_optimal = false;
         result.nodes_explored = 0;
 
-        // ICM for strong initial primal
-        ICM1DSolver icm(N_, K_, pairs_, rel_angles_, search_rad_, sigma_rad_,
-                        100, fixed_cam_, fixed_bin_, false);
-        auto icm_result = icm.solve(max_restarts_icm);
-
-        best_primal_.store(icm_result.energy);
-        best_assignment_ = icm_result.assignment;
-
-        // Warm-start with the caller's incumbent when it beats the internal ICM:
-        // a better feasible solution only improves pruning and the reported gap.
-        if (init_assignment && init_energy > icm_result.energy) {
+        if (init_assignment) {
+            // The caller's incumbent (in the pipeline: the best of multi-start
+            // ICM and TRW-S) seeds the primal and the feasible sets; running
+            // multi-start ICM again here would only repeat that work.
             best_primal_.store(init_energy);
             best_assignment_ = *init_assignment;
+        } else {
+            ICM1DSolver icm(N_, K_, pairs_, rel_angles_, search_rad_, sigma_rad_,
+                            100, fixed_cam_, fixed_bin_, false);
+            auto icm_result = icm.solve(max_restarts_icm);
+            best_primal_.store(icm_result.energy);
+            best_assignment_ = icm_result.assignment;
         }
         nodes_explored_.store(0);
         max_nodes_ = max_nodes;
@@ -92,7 +99,6 @@ public:
         std::vector<int> assignment(N_, -1);
         assignment[fixed_cam_] = fixed_bin_;
         double node_ub = compute_node_bound(assignment);
-        tightest_ub_.store(node_ub);
         double tight_gap = (node_ub - best_primal_.load()) / std::max(1.0, node_ub);
 
         if (verbose_) {
@@ -123,20 +129,25 @@ public:
             return result;
         }
 
-        // Choose first branching node and run subtrees in parallel
-        int first_branch = choose_branch_node(assignment);
-        if (first_branch >= 0) {
-            parallel_branch(assignment, first_branch);
-        }
+        // Split the top of the tree into subproblems and search them in parallel.
+        // open_ub is the largest bound among the nodes left open when the
+        // budget ran out, or -inf if the search finished.
+        double open_ub = parallel_branch(assignment, node_ub);
 
         result.assignment = best_assignment_;
         result.energy = best_primal_.load();
         result.nodes_explored = nodes_explored_.load();
 
-        // Certified if: (a) search completed, or (b) remaining gap is small
-        bool search_complete = (nodes_explored_.load() <= max_nodes_) && !time_exceeded();
-        double final_gap = (tightest_ub_.load() - result.energy) / std::max(1.0, tightest_ub_.load());
-        result.certified_optimal = search_complete || (final_gap < 0.01);
+        // Every labeling in prod F_i scores at most max(incumbent, open_ub):
+        // explored and pruned subtrees cannot beat the incumbent. The root
+        // bound is valid too, so keep the smaller of the two.
+        bool search_complete = open_ub == -std::numeric_limits<double>::infinity();
+        double ub = std::min(node_ub, std::max(result.energy, open_ub));
+        double final_gap = (ub - result.energy) / std::max(1.0, ub);
+        // Certified if the search finished, or if the root-bound gap is below
+        // 1% (a tolerance rule that is not part of the paper's Algorithm 1).
+        double root_gap = (node_ub - result.energy) / std::max(1.0, node_ub);
+        result.certified_optimal = search_complete || (root_gap < 0.01);
         result.final_gap = std::max(0.0, final_gap);
 
         if (verbose_) {
@@ -154,6 +165,7 @@ private:
     int N_, K_;
     int fixed_cam_, fixed_bin_;
     bool verbose_;
+    int num_threads_;
     const std::vector<std::pair<int,int>>& pairs_;
     std::vector<double> rel_angles_;
     double search_rad_, sigma_rad_;
@@ -168,11 +180,10 @@ private:
     // Shared across threads (atomic for primal, mutex for assignment)
     std::atomic<double> best_primal_;
     std::unordered_map<int, int> best_assignment_;
-    std::atomic<int> nodes_explored_;
+    std::atomic<long long> nodes_explored_;
     long long max_nodes_;
     std::chrono::high_resolution_clock::time_point start_time_;
     double max_time_sec_ = 10.0;
-    std::atomic<double> tightest_ub_;  // tightest upper bound seen during search
 
     #ifdef _OPENMP
     omp_lock_t assignment_lock_;
@@ -370,84 +381,122 @@ private:
         #endif
     }
 
-    /**
-     * Parallel top-level branching: explore each candidate of the first
-     * branch node in parallel, each thread with its own assignment copy.
-     */
-    void parallel_branch(std::vector<int>& root_assignment, int first_node) {
-        // Build candidates for the first branching node
-        struct Candidate { int label; double ub; };
-        std::vector<Candidate> candidates;
-        for (int k : feasible_[first_node]) {
-            root_assignment[first_node] = k;
-            double cub = compute_node_bound(root_assignment);
-            root_assignment[first_node] = -1;
-            if (cub > best_primal_.load() + 1e-6)
-                candidates.push_back({k, cub});
-        }
+    // Open subproblems per thread in the parallel frontier. Subtree sizes vary
+    // by orders of magnitude, so several per thread keep the dynamic schedule
+    // balanced.
+    static constexpr int kSubproblemsPerThread = 8;
 
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) { return a.ub > b.ub; });
+    struct Subproblem {
+        std::vector<int> assignment;
+        double ub;
+    };
 
-        if (verbose_) {
-            std::cout << "  BnB parallel: " << candidates.size() << " top-level branches";
-            #ifdef _OPENMP
-            std::cout << " on " << omp_get_max_threads() << " threads";
-            #endif
-            std::cout << std::endl;
-        }
-
-        #ifdef _OPENMP
-        #pragma omp parallel
-        {
-            // Each thread gets its own assignment copy
-            std::vector<int> local_assignment = root_assignment;
-
-            #pragma omp for schedule(dynamic)
-            for (int c = 0; c < (int)candidates.size(); c++) {
-                if (nodes_explored_.load() > max_nodes_ || time_exceeded()) continue;
-                if (candidates[c].ub <= best_primal_.load() + 1e-6) continue;
-
-                local_assignment[first_node] = candidates[c].label;
-                branch_serial(local_assignment);
-                local_assignment[first_node] = -1;
-            }
-        }
-        #else
-        // Serial fallback
-        for (auto& [label, cub] : candidates) {
-            if (nodes_explored_.load() > max_nodes_) break;
-            if (cub <= best_primal_.load() + 1e-6) break;
-            root_assignment[first_node] = label;
-            branch_serial(root_assignment);
-            root_assignment[first_node] = -1;
-        }
-        #endif
+    bool budget_exhausted() const {
+        return nodes_explored_.load() > max_nodes_ || time_exceeded();
     }
 
     /**
-     * Serial BnB branch (called from each thread with its own assignment copy).
-     * Reads best_primal_ atomically for pruning.
+     * Expand the tree breadth-first from the root until at least `target`
+     * open subproblems remain (or the tree is exhausted). Pruned children are
+     * dropped and complete assignments are scored, so every subproblem left
+     * in the frontier still needs a search.
      */
-    void branch_serial(std::vector<int>& assignment) {
-        nodes_explored_.fetch_add(1);
-        if (nodes_explored_.load() > max_nodes_ || time_exceeded()) return;
+    std::vector<Subproblem> build_frontier(const std::vector<int>& root, double root_ub,
+                                           int target, int& depth) {
+        std::vector<Subproblem> frontier;
+        frontier.push_back({root, root_ub});
+        depth = 0;
 
-        double ub = compute_node_bound(assignment);
-        if (ub <= best_primal_.load() + 1e-6) return;
-
-        int free_count = 0;
-        for (int i = 0; i < N_; i++)
-            if (assignment[i] < 0) free_count++;
-
-        if (free_count == 0) {
-            double energy = compute_energy(assignment);
-            update_best(energy, assignment);
-            return;
+        while ((int)frontier.size() < target && !budget_exhausted()) {
+            std::vector<Subproblem> next;
+            for (auto& sp : frontier) {
+                if (sp.ub <= best_primal_.load() + 1e-6) continue;
+                int node = choose_branch_node(sp.assignment);
+                if (node < 0) {
+                    update_best(compute_energy(sp.assignment), sp.assignment);
+                    continue;
+                }
+                nodes_explored_.fetch_add(1);
+                for (int k : feasible_[node]) {
+                    sp.assignment[node] = k;
+                    double cub = compute_node_bound(sp.assignment);
+                    if (cub > best_primal_.load() + 1e-6)
+                        next.push_back({sp.assignment, cub});
+                }
+            }
+            frontier.swap(next);
+            ++depth;
+            if (frontier.empty()) break;
         }
 
+        // Most promising subtrees first.
+        std::sort(frontier.begin(), frontier.end(),
+                  [](const Subproblem& a, const Subproblem& b) { return a.ub > b.ub; });
+        return frontier;
+    }
+
+    /**
+     * Parallel search: split the top of the tree into a frontier of open
+     * subproblems, then run a serial depth-first search on each, with the
+     * subproblems handed out to threads dynamically. Threads share the
+     * incumbent (best_primal_) for pruning.
+     *
+     * Returns the largest bound among the nodes left open when the budget ran
+     * out, or -inf if the search finished.
+     */
+    double parallel_branch(const std::vector<int>& root_assignment, double root_ub) {
+        int threads = 1;
+        #ifdef _OPENMP
+        threads = num_threads_ > 0 ? num_threads_ : omp_get_max_threads();
+        #endif
+
+        int depth = 0;
+        std::vector<Subproblem> frontier = build_frontier(
+            root_assignment, root_ub, threads > 1 ? kSubproblemsPerThread * threads : 1, depth);
+
+        if (verbose_) {
+            std::cout << "  BnB parallel: " << frontier.size()
+                      << " subproblems at depth " << depth
+                      << " on " << threads << " threads" << std::endl;
+        }
+
+        double open_ub = -std::numeric_limits<double>::infinity();
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads) reduction(max : open_ub)
+        #endif
+        for (int c = 0; c < (int)frontier.size(); c++) {
+            Subproblem& sp = frontier[c];
+            if (sp.ub <= best_primal_.load() + 1e-6) continue;      // pruned
+            if (budget_exhausted()) {                               // never searched
+                open_ub = std::max(open_ub, sp.ub);
+                continue;
+            }
+            open_ub = std::max(open_ub, branch_serial(sp.assignment, sp.ub));
+        }
+        return open_ub;
+    }
+
+    /**
+     * Serial depth-first search below one node (called from each thread with
+     * its own assignment copy). `ub` is the node's bound, already computed by
+     * the caller. Reads best_primal_ atomically for pruning.
+     *
+     * Returns -inf if the subtree was searched completely (explored or
+     * pruned). If the budget ran out first, returns the largest bound among
+     * the nodes left open, so max(incumbent, return value) bounds every
+     * labeling in the subtree.
+     */
+    double branch_serial(std::vector<int>& assignment, double ub) {
+        constexpr double kClosed = -std::numeric_limits<double>::infinity();
+        nodes_explored_.fetch_add(1);
+        if (ub <= best_primal_.load() + 1e-6) return kClosed;
+        if (budget_exhausted()) return ub;
+
         int branch_node = choose_branch_node(assignment);
-        if (branch_node < 0) return;
+        if (branch_node < 0) {  // all nodes fixed
+            update_best(compute_energy(assignment), assignment);
+            return kClosed;
+        }
 
         struct Candidate { int label; double ub; };
         std::vector<Candidate> candidates;
@@ -464,13 +513,18 @@ private:
         std::sort(candidates.begin(), candidates.end(),
                   [](const Candidate& a, const Candidate& b) { return a.ub > b.ub; });
 
+        double open_ub = kClosed;
         for (auto& [label, cub] : candidates) {
+            // Sorted by bound: once one candidate is pruned, so are the rest.
             if (cub <= best_primal_.load() + 1e-6) break;
-            if (nodes_explored_.load() > max_nodes_ || time_exceeded()) break;
+            // Out of budget: the remaining candidates stay open, and this one
+            // has the largest bound among them.
+            if (budget_exhausted()) { open_ub = std::max(open_ub, cub); break; }
             assignment[branch_node] = label;
-            branch_serial(assignment);
+            open_ub = std::max(open_ub, branch_serial(assignment, cub));
             assignment[branch_node] = -1;
         }
+        return open_ub;
     }
 };
 
