@@ -37,9 +37,9 @@ LABELS = {
 GRAPHS = [("full", "Fully connected"), ("sparse", "Sparse"), ("sequential", "Sequential")]
 ROWS = [
     ("outlier", "Outlier ratio (%)", True, "Outlier sweep\n" + r"($\sigma_{\mathrm{noise}}=2°$)"),
-    ("noise", r"Noise $\sigma_{\mathrm{noise}}$ (deg)", False, "Noise sweep\n" + r"($\eta=50\%$)"),
+    ("noise", r"Noise $\sigma_{\mathrm{noise}}$ (deg)", False, "Noise sweep\n" + r"($\eta=60\%$)"),
     ("gravity", r"Gravity noise $\sigma_{\mathrm{grav}}$ (deg)", False,
-     "Gravity noise sweep\n" + r"($\eta=50\%$, $\sigma_{\mathrm{noise}}=2°$)"),
+     "Gravity noise sweep\n" + r"($\eta=60\%$, $\sigma_{\mathrm{noise}}=2°$)"),
 ]
 
 
