@@ -41,12 +41,7 @@ py::tuple to_python(const RotAvg1DResult& result) {
     info["num_levels"] = result.num_levels_solved;
     info["bnb_nodes"] = result.bnb_nodes;
     info["upper_bound"] = result.upper_bound;
-    info["absolute_gap"] = result.absolute_gap;
-    info["certified_optimal"] = result.certified_optimal;
-    info["certified_within_tolerance"] = result.certified_within_tolerance;
-    info["relative_gap"] = result.relative_gap;
-    info["relative_gap_tolerance"] = result.relative_gap_tolerance;
-    info["termination"] = result.termination;
+    info["certified"] = result.certified;
     info["coarse_labels"] = result.coarse_labels;
 
     return py::make_tuple(angles, mask, errors, info);

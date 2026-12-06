@@ -99,27 +99,25 @@ result = pyoptrot1d.solve(num_nodes=4, edges=edges, rel_angles=rel_angles)
 
 print(np.rad2deg(result.angles))      # ≈ [0, 30, 75, 135], up to a global rotation
 print(result.inlier_mask)             # [ True  True  True  True  True False]
-print(result.certified_within_tolerance, result.relative_gap)
+print(result.certified)               # True
 ```
 
-`examples/quickstart.py` solves a synthetic sparse graph using the default
-progressive backend (automatically selecting CUDA when available, CPU
-otherwise, or falling back to native C++ `"cycle"` BnB if PyTorch is not
-installed):
+`examples/quickstart.py` runs three versions of our method on the same graph:
+1. **MRF** (`skip_bnb=True`)
+2. **Pruned-label method** (`retained_only=True`, default 2-minute budget)
+3. **Full progressive method** on the full grid (default 5-minute budget;
+   selects CUDA when available, CPU otherwise, or falls back to native C++
+   `"cycle"` BnB if PyTorch is not installed)
 
 ```bash
-# Default 20-node sparse graph with 60% outliers
+# Default 50-node sparse graph with 60% outliers
 python examples/quickstart.py
 
-# 100-node sparse graph with 70% outliers (certifies full 64-bin grid within 1%)
-python examples/quickstart.py --nodes 100 --outliers 0.7 --seed 1000 --budget 300
+# 100-node sparse graph with 70% outliers
+python examples/quickstart.py --nodes 100 --outliers 0.7 --seed 1000
 
-# 100-node sparse graph with 80% outliers and strict pruning diagnostics
-python examples/quickstart.py --nodes 100 --outliers 0.8 --seed 1027 --budget 300 --strict-pruning
-
-# Force CPU or the zero-dependency native C++ cycle branch-and-bound backend
+# Force CPU
 python examples/quickstart.py --device cpu
-python examples/quickstart.py --backend cycle
 ```
 
 ---
@@ -143,7 +141,8 @@ python examples/quickstart.py --backend cycle
 | `relative_gap_tolerance` | `0.01` | stop once a full-grid bound proves `energy >= (1 - tol) * optimum`; `0` requests absolute gap ≤ 10⁻⁶ |
 | `certification_backend` | `"progressive"` | `"progressive"` (default; falls back to `"cycle"` if Torch is not installed) or `"cycle"` (native C++ cycle BnB) |
 | `certification_device` | `"auto"` | `"auto"` (CUDA if available, else CPU), `"cuda"`, or `"cpu"` for `"progressive"` |
-| `strict_pruning` | `False` | with `"progressive"`, keep seeking strict optimum-preserving label exclusions after meeting the relative gap |
+| `retained_only` | `False` | with `"progressive"`, certify only the ICM-pruned label box |
+| `strict_pruning` | `False` | with `"progressive"`, keep seeking strict optimum-preserving label exclusions after certification |
 | `num_threads` | `0` | parallel worker threads (`0` = OpenMP default for `"cycle"`, up to 6 for `"progressive"`) |
 | `skip_bnb` | `False` | skip certification search and keep the multi-start ICM / TRW-S labelling |
 | `use_irls` | `True` | polish angles with L1-ADMM + Geman–McClure IRLS on the recovered inliers |
@@ -158,23 +157,18 @@ python examples/quickstart.py --backend cycle
 | `inlier_mask` | `(E,)` bool | edges with residual below `classification_threshold_deg` |
 | `edge_residuals` | `(E,)` float | circular residual of each edge (radians) |
 | `energy` | float | coarse-grid MRF objective of `coarse_labels` |
+| `upper_bound` | float | verified upper bound on the full coarse-grid optimum |
+| `certified` | bool | `True` if the coarse-grid solution is certified (within `relative_gap_tolerance`, default 1%), `False` otherwise |
 | `coarse_labels` | `(N,)` int | coarse-grid witness prior to graph-cut and IRLS refinement |
-| `upper_bound`, `absolute_gap` | float | verified upper bound on the full coarse-grid optimum, and `upper_bound - energy` |
-| `relative_gap`, `relative_gap_tolerance` | float | `(upper_bound - energy) / upper_bound`, and the requested tolerance |
-| `certified_optimal` | bool | full-grid optimality proved to absolute tolerance 10⁻⁶ |
-| `certified_within_tolerance` | bool | full-grid certificate at `relative_gap_tolerance` (or absolute gap ≤ 10⁻⁶) |
-| `termination` | str | `optimal`, `gap_tolerance`, `time_limit`, `node_limit`, `bound_limit`, or `skipped` |
-| `difference_nodes`, `difference_upper_bounds` | pair and `(K,)` array, or `None` | when pair pricing ran, entry `d` bounds every full-grid assignment with `(label[B] - label[A]) % K == d` |
-| `progressive_report` | dict or `None` | stage report for `"progressive"` (`initial` covers the ICM-retained box; top-level `Result` fields cover the full grid) |
 | `timing` | dict | per-stage wall-clock timings in ms (`icm_ms`, `bnb_ms` / `progressive_ms`, `graphcut_ms`, `irls_ms`, `total_ms`) |
 
-**Certificate scope.** Every reported upper bound and certificate flag applies
+**Certificate scope.** Every reported upper bound and `certified` flag applies
 to the truncated-Gaussian MRF on the full *K*-bin coarse grid (every bound is
 independently checked in float64 with outward roundoff guards). Subsequent
 binary graph-cut refinement and IRLS produce continuous angles and do not
 inherit the discrete certificate. When the budget expires, the best coarse
-witness is still refined, while `certified_within_tolerance` remains `False`
-unless a valid full-grid bound meets the tolerance.
+witness is still refined, with `certified = False` unless a valid full-grid
+bound certifies the solution.
 
 **Additional entry points.**
 * `pyoptrot1d.certify_progressive(num_nodes, edges, rel_angles, ...)` runs the
@@ -210,7 +204,7 @@ optional):
 std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}, {0, 2}};
 std::vector<double> rel_angles = {0.1, 0.2, 0.3};  // radians
 RotAvg1DResult res = solve_1d_rotation_averaging(3, edges, rel_angles);
-// res.angles, res.inlier_mask, res.edge_errors, res.upper_bound, res.certified_within_tolerance
+// res.angles, res.inlier_mask, res.edge_errors, res.upper_bound, res.certified
 ```
 
 Build the standalone C++ example:

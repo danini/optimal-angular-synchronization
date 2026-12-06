@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 import importlib.util
 import sys
 import time
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 import warnings
 
 import numpy as np
@@ -49,51 +49,25 @@ class Result:
         Circular residual |rel_angle - (theta_j - theta_i)| of every edge, radians.
     energy : float
         Coarse-grid MRF energy of ``coarse_labels``.
-    timing : dict
-        Per-stage wall-clock times in milliseconds and solver statistics.
+    upper_bound : float
+        Verified upper bound on the full coarse-grid optimum.
+    certified : bool
+        ``True`` if the coarse-grid solution is certified within the
+        requested tolerance (1% by default), ``False`` otherwise.
     coarse_labels : (N,) integer array
         Witness for the coarse-grid objective, before continuous refinement.
-    upper_bound, absolute_gap : float
-        Full-grid upper bound and its difference from ``energy``.
-    certified_optimal : bool
-        Whether the full coarse-grid problem is solved to absolute tolerance
-        1e-6. This does not certify the later graph-cut/IRLS angles or the
-        continuous maximum-consensus objective.
-    certified_within_tolerance : bool
-        Whether a full-grid upper bound proves the requested relative gap
-        (1% by default), or the absolute gap is at most 1e-6.
-    relative_gap, relative_gap_tolerance : float
-        (upper_bound - energy) / upper_bound, and the requested stopping gap.
-    difference_nodes, difference_upper_bounds : tuple or None, array or None
-        When pair pricing ran, entry d bounds all assignments with
-        ``(label[B] - label[A]) % K == d`` for nodes ``(A, B)``. Entries
-        strictly below ``energy - 1e-6`` exclude that difference from every
-        global optimum.
-    termination : str
-        ``optimal``, ``gap_tolerance``, ``time_limit``, ``node_limit``,
-        ``bound_limit``, or ``skipped``. IRLS-only results have ``not_run``.
-    progressive_report : dict or None
-        Stage results for the progressive backend. ``initial`` covers the
-        ICM-retained box; the top-level ``Result`` certificate fields cover
-        the full grid.
+    timing : dict
+        Per-stage wall-clock times in milliseconds and solver statistics.
     """
 
     angles: np.ndarray
     inlier_mask: np.ndarray
     edge_residuals: np.ndarray
     energy: float
-    timing: Dict[str, float] = field(default_factory=dict)
     upper_bound: float = float("inf")
-    absolute_gap: float = float("inf")
-    certified_optimal: bool = False
-    certified_within_tolerance: bool = False
-    relative_gap: float = float("inf")
-    relative_gap_tolerance: float = 0.01
-    termination: str = "not_run"
-    coarse_labels: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
-    difference_nodes: Optional[Tuple[int, int]] = None
-    difference_upper_bounds: Optional[np.ndarray] = None
-    progressive_report: Optional[dict] = field(default=None, repr=False)
+    certified: bool = False
+    coarse_labels: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64), repr=False)
+    timing: Dict[str, float] = field(default_factory=dict)
 
 
 def _progressive_dependencies_available() -> bool:
@@ -143,10 +117,7 @@ def _prepare(num_nodes, edges, rel_angles):
 def _to_result(num_nodes, out):
     angles_dict, mask, errors, info = out
     angles = np.array([angles_dict.get(i, 0.0) for i in range(num_nodes)])
-    certificate = {key: info.pop(key) for key in (
-        "upper_bound", "absolute_gap", "certified_optimal", "certified_within_tolerance",
-        "relative_gap", "relative_gap_tolerance", "termination", "coarse_labels"
-    ) if key in info}
+    certificate = {key: info.pop(key) for key in ("upper_bound", "certified", "coarse_labels") if key in info}
     if "coarse_labels" in certificate:
         certificate["coarse_labels"] = np.asarray(certificate["coarse_labels"], dtype=np.int64)
     return Result(
@@ -159,23 +130,14 @@ def _to_result(num_nodes, out):
     )
 
 
-def _finish_certificate(result, upper, tolerance, deadline):
+def _finish_certificate(result, upper, tolerance):
     if not np.isfinite(upper) or upper < result.energy - 1e-8:
         raise RuntimeError("full-grid upper bound is below the witness or nonfinite")
     result.upper_bound = max(result.energy, float(upper))
-    result.absolute_gap = result.upper_bound - result.energy
-    result.relative_gap = result.absolute_gap / result.upper_bound if result.upper_bound > 0 else 0.0
-    result.relative_gap_tolerance = tolerance
-    result.certified_optimal = result.absolute_gap <= 1e-6
-    result.certified_within_tolerance = (
-        result.certified_optimal or result.energy >= (1.0 - tolerance) * result.upper_bound
+    result.certified = bool(
+        result.upper_bound - result.energy <= 1e-6
+        or result.energy >= (1.0 - tolerance) * result.upper_bound
     )
-    if result.certified_optimal:
-        result.termination = "optimal"
-    elif result.certified_within_tolerance:
-        result.termination = "gap_tolerance"
-    else:
-        result.termination = "time_limit" if time.perf_counter() >= deadline else "bound_limit"
 
 
 def solve(
@@ -197,6 +159,7 @@ def solve(
     relative_gap_tolerance: float = 0.01,
     certification_backend: str = "progressive",
     certification_device: str = "auto",
+    retained_only: bool = False,
     strict_pruning: bool = False,
 ) -> Result:
     """Robust angular synchronization (1D rotation averaging).
@@ -228,10 +191,12 @@ def solve(
         Gaussian kernel width in degrees; negative means sigma = tau.
     bnb_time_budget_s, bnb_max_nodes : float, int
         Budget of the certification search. If it runs out, the best
-        labelling found so far is refined, with an explicit remaining gap.
+        labelling found so far is refined with ``certified=False``.
     relative_gap_tolerance : float
-        Stop when a full-grid upper bound proves energy >= (1 - tolerance) *
-        optimum. Default 0.01 (1%); use 0 for absolute tolerance 1e-6.
+        Optimality gap threshold for certification (default 0.01 = 1%).
+        The returned ``Result.certified`` is ``True`` iff a full-grid upper
+        bound proves ``energy >= (1 - tolerance) * optimum`` (or absolute
+        gap <= 1e-6).
     certification_backend : {"progressive", "cycle"}
         ``progressive`` (default) certifies the ICM-retained box with one-hot
         moment bounds and progressively bounds/expands the exterior using
@@ -243,9 +208,12 @@ def solve(
     certification_device : {"auto", "cuda", "cpu"}
         Device for the ``progressive`` backend. ``auto`` (default) uses CUDA
         when available and otherwise runs on CPU.
+    retained_only : bool
+        With ``progressive``, certify only the ICM-pruned label box without
+        running full-grid exterior certification.
     strict_pruning : bool
         With ``progressive``, continue seeking strict label exclusions after
-        reaching the requested relative gap tolerance.
+        certification.
     num_threads : int
         Threads for parallel stages; 0 (or negative) uses the OpenMP default
         for ``cycle`` and up to 6 CPU workers for ``progressive``.
@@ -262,8 +230,10 @@ def solve(
     start = time.perf_counter()
     if certification_backend not in ("progressive", "cycle"):
         raise ValueError("certification_backend must be 'progressive' or 'cycle'")
-    if strict_pruning and certification_backend != "progressive":
-        raise ValueError("strict_pruning requires certification_backend='progressive'")
+    if (strict_pruning or retained_only) and certification_backend != "progressive":
+        raise ValueError("retained_only and strict_pruning require certification_backend='progressive'")
+    if retained_only and strict_pruning:
+        raise ValueError("retained_only cannot be combined with strict_pruning")
     if certification_device not in ("auto", "cuda", "cpu"):
         raise ValueError("certification_device must be 'auto', 'cuda', or 'cpu'")
     n, pairs, rel = _prepare(num_nodes, edges, rel_angles)
@@ -317,10 +287,18 @@ def solve(
             device=resolved_device,
             num_threads=num_threads if num_threads > 0 else 6,
             strict_pruning=strict_pruning,
+            retained_only=retained_only,
         )
-        upper = proof["full_upper"] if "full_upper" in proof else proof["rounds"][-1]["upper"]
+        if retained_only:
+            witness = proof["initial"]["labels"]
+            witness_score = proof["initial"]["score"]
+            upper = proof["initial"]["upper"]
+        else:
+            witness = proof["best_feasible_labels"]
+            witness_score = proof["best_feasible_score"]
+            upper = proof["full_upper"] if "full_upper" in proof else proof["rounds"][-1]["upper"]
         out = refine_coarse_labels(
-            proof["best_feasible_labels"],
+            witness,
             num_bins.bit_length() - 1,
             num_levels,
             pairs,
@@ -334,16 +312,9 @@ def solve(
             num_threads,
         )
         result = _to_result(n, out)
-        if not np.isclose(result.energy, proof["best_feasible_score"], rtol=1e-10, atol=1e-8):
+        if not np.isclose(result.energy, witness_score, rtol=1e-10, atol=1e-8):
             raise RuntimeError("progressive witness disagrees with its native coarse score")
-        _finish_certificate(result, upper, relative_gap_tolerance, deadline)
-        result.progressive_report = proof
-        pair_info = proof.get("peak_rotation_pricing") or proof.get("relative_pair")
-        if pair_info is not None and "vertices" in pair_info and "upper_bounds" in pair_info:
-            result.difference_nodes = tuple(int(v) for v in pair_info["vertices"])
-            result.difference_upper_bounds = np.minimum(
-                result.upper_bound, np.asarray(pair_info["upper_bounds"], dtype=float)
-            )
+        _finish_certificate(result, upper, relative_gap_tolerance)
         result.timing["progressive_ms"] = 1000.0 * proof["wall_s"]
         result.timing["total_ms"] = 1000.0 * (time.perf_counter() - start)
         return result
@@ -449,15 +420,12 @@ def certify_progressive(
     pair_counts = np.unique(np.sort(np.asarray(pairs), axis=1), return_counts=True, axis=0)[1]
     allowance = 8 * np.finfo(float).eps * (len(pairs) + float(pair_counts @ (pair_counts - 1)))
 
-    # Fast path when native ICM + TRW-S already certifies the full grid,
-    # or when zero certification budget was requested.
-    if (native.certified_within_tolerance and not strict_pruning and not retained_only) or (
-        budget_s <= 0.0 and not retained_only
-    ):
+    # Fast path when native ICM + TRW-S already certifies the full grid (and hence
+    # also the pruned box), or when zero certification budget was requested.
+    if (native.certified and not strict_pruning) or budget_s <= 0.0:
         kept = icm_domains(c, native.coarse_labels)
         elapsed = time.perf_counter() - start
-        certified = bool(native.certified_within_tolerance)
-        unresolved = int((~kept[1:]).sum())
+        certified = bool(native.certified)
         initial = dict(
             score=float(native.energy),
             upper=float(native.upper_bound),
@@ -466,6 +434,14 @@ def certify_progressive(
             boxes=0,
             completed_s=elapsed,
         )
+        if retained_only:
+            return dict(
+                initial=initial,
+                initial_domains=kept,
+                initial_labels=native.coarse_labels,
+                wall_s=elapsed,
+            )
+        unresolved = int((~kept[1:]).sum())
         round_entry = dict(
             round=0,
             score=float(native.energy),
@@ -480,11 +456,6 @@ def certify_progressive(
             complete_coverage=unresolved == 0,
             unresolved=unresolved,
         )
-        termination = (
-            ("optimal" if native.certified_optimal else "tolerance")
-            if certified
-            else "time_limit"
-        )
         return dict(
             initial=initial,
             rounds=[round_entry],
@@ -497,7 +468,6 @@ def certify_progressive(
             full_upper=float(native.upper_bound),
             full_certified=certified,
             pending_shell=None,
-            termination=termination,
             wall_s=elapsed,
         )
 

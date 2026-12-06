@@ -23,4 +23,4 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
       - name: Run quickstart
-        run: python examples/quickstart.py
+        run: python examples/quickstart.py --nodes 20 --outliers 0.4 --pruned-budget 10 --full-budget 10

@@ -46,12 +46,10 @@ def test_cycle_full_domain_certificate_against_enumeration(seed, bins, n, sigma)
         assert witness == pytest.approx(result.energy, abs=1e-9)
         assert result.energy <= optimum + 1e-9
         assert result.upper_bound >= optimum - 1e-9
-        assert result.absolute_gap == pytest.approx(result.upper_bound - result.energy)
-        if result.certified_optimal:
+        if result.certified:
             assert optimum - result.energy <= 1.01e-6
-            assert result.termination == "optimal"
         if budget == 3:
-            assert result.certified_optimal
+            assert result.certified
 
 
 @pytest.mark.parametrize("seed,bins,n,sigma", [
@@ -82,7 +80,7 @@ def test_progressive_full_domain_certificate_against_enumeration(seed, bins, n, 
         assert witness == pytest.approx(result.energy, abs=1e-9)
         assert result.energy <= optimum + 1e-9
         assert result.upper_bound >= optimum - 1e-9
-        if result.certified_within_tolerance:
+        if result.certified:
             assert result.energy >= 0.99 * optimum - 1e-8
 
 
@@ -97,9 +95,7 @@ def test_disconnected_graph_and_isolated_gauge(backend, tolerance):
         6, edges, rel, num_threads=2, relative_gap_tolerance=tolerance,
         certification_backend=backend, certification_device="cpu",
     )
-    assert result.certified_within_tolerance
-    if tolerance == 0.0:
-        assert result.certified_optimal
+    assert result.certified
     assert len(result.coarse_labels) == 6
     assert result.upper_bound >= result.energy
     assert scores(result.coarse_labels, edges, rel, 64, 5)[0] == pytest.approx(result.energy)
@@ -135,10 +131,7 @@ def test_progressive_result_refines_its_own_witness(monkeypatch, use_full_upper)
     np.testing.assert_array_equal(result.inlier_mask, ~native.inlier_mask)
     assert result.energy == pytest.approx(score)
     assert result.upper_bound == 2.
-    assert result.relative_gap == pytest.approx(.5)
-    assert result.progressive_report["initial"]["certified"]
-    assert not result.certified_within_tolerance
-    assert not result.certified_optimal
+    assert not result.certified
 
 
 @pytest.mark.parametrize("backend", ["cycle", "progressive"])
@@ -151,10 +144,8 @@ def test_budget_exhaustion_does_not_claim_a_certificate(backend):
         100, p.edges, p.rel_angles, bnb_time_budget_s=0,
         num_threads=1, certification_backend=backend, certification_device="cpu",
     )
-    assert not result.certified_optimal
-    assert not result.certified_within_tolerance
-    assert result.termination == "time_limit"
-    assert result.absolute_gap > 1e-6
+    assert not result.certified
+    assert result.upper_bound - result.energy > 1e-6
     assert result.timing["bnb_nodes"] == 0
     assert scores(result.coarse_labels, p.edges, p.rel_angles, 64, 5)[0] == pytest.approx(result.energy)
 
@@ -175,11 +166,8 @@ def test_relative_certificates_cover_the_full_label_space(tolerance):
             certification_backend="cycle",
         )
         assert result.upper_bound >= exact - 1e-9
-        assert result.certified_within_tolerance
+        assert result.certified
         assert result.energy >= (1 - tolerance) * exact - 1e-9
-        assert result.relative_gap == pytest.approx((result.upper_bound - result.energy) / result.upper_bound)
-        assert result.certified_optimal == (result.absolute_gap <= 1e-6)
-        assert result.termination == ("optimal" if result.certified_optimal else "gap_tolerance")
 
 
 @pytest.mark.parametrize("tolerance", [-.01, 1., float("nan"), float("inf")])

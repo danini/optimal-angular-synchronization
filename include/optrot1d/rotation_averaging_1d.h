@@ -50,12 +50,7 @@ struct RotAvg1DResult {
     double time_irls_ms = 0;
     double energy = 0;
     double upper_bound = std::numeric_limits<double>::infinity();
-    double absolute_gap = std::numeric_limits<double>::infinity();
-    bool certified_optimal = false;
-    bool certified_within_tolerance = false;
-    double relative_gap = std::numeric_limits<double>::infinity();
-    double relative_gap_tolerance = .01;
-    std::string termination = "not_run";
+    bool certified = false;
     std::vector<int> coarse_labels;
     int num_levels_solved = 0;
     long long bnb_nodes = 0;
@@ -253,7 +248,6 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     RotAvg1DResult result;
     if (!std::isfinite(relative_gap_tolerance) || relative_gap_tolerance < 0 || relative_gap_tolerance >= 1)
         throw std::invalid_argument("relative_gap_tolerance must be in [0, 1)");
-    result.relative_gap_tolerance = relative_gap_tolerance;
 
     double inlier_threshold_rad = inlier_threshold_deg * M_PI / 180.0;
 
@@ -378,7 +372,6 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     bool gap_closed = bnb::gap_within_tolerance(primal, dual, relative_gap_tolerance);
 
     result.upper_bound = dual;
-    result.termination = dual - primal <= 1e-6 ? "optimal" : (gap_closed ? "gap_tolerance" : "skipped");
 
     result.time_icm_ms = std::chrono::duration<double, std::milli>(
         Clock::now() - t0).count();
@@ -415,7 +408,6 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
         result.energy = primal;
         result.bnb_nodes = bnb_result.nodes_explored;
         result.upper_bound = std::min(result.upper_bound, bnb_result.upper_bound);
-        result.termination = bnb_result.termination;
         gap_closed = bnb_result.certified_within_tolerance;
 
         if (verbose) {
@@ -426,13 +418,8 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     }
 
     result.upper_bound = std::max(primal, result.upper_bound);
-    result.absolute_gap = result.upper_bound - primal;
-    result.certified_optimal = result.absolute_gap <= 1e-6;
-    result.relative_gap = bnb::relative_optimality_gap(primal, result.upper_bound);
-    result.certified_within_tolerance = bnb::gap_within_tolerance(primal, result.upper_bound,
-                                                               relative_gap_tolerance);
-    if (result.certified_within_tolerance)
-        result.termination = result.certified_optimal ? "optimal" : "gap_tolerance";
+    result.certified = bnb::gap_within_tolerance(primal, result.upper_bound,
+                                                 relative_gap_tolerance);
     result.coarse_labels.resize(N);
     for (int i = 0; i < N; ++i) result.coarse_labels[i] = best_assignment.at(i);
     refine_coarse_labels(result, pairs, rel_angles, initial_bits, num_levels, inlier_threshold_rad,

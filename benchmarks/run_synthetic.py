@@ -88,11 +88,7 @@ def run_sweep(sweep, graph, levels, seeds, methods, n, noise_deg, outlier_ratio,
                     "time": elapsed,
                 }
                 if res is not None:
-                    record.update(
-                        certified=bool(res.certified_within_tolerance),
-                        relative_gap=float(res.relative_gap),
-                        termination=res.termination,
-                    )
+                    record["certified"] = bool(res.certified)
                 results[name][str(level)].append(record)
         print_level(sweep, level, results, methods)
     return results

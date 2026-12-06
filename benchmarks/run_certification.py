@@ -4,9 +4,8 @@ Example (N=100, sparse graphs, paper seeds, 0%..70% outliers):
     python benchmarks/run_certification.py --nodes 100 --seeds 50 --levels 0 .1 .2 .3 .4 .5 .6 .7 --require-all
 
 The coarse witness is independently verified against the raw measurements.
-Certification requires a valid full-grid upper bound within the requested
-relative gap (1% by default). Each completed instance is flushed to JSONL
-immediately so interrupted runs retain their measurements.
+Each completed instance is flushed to JSONL immediately so interrupted runs
+retain their measurements.
 """
 
 import argparse
@@ -22,7 +21,7 @@ import pyoptrot1d
 from pyoptrot1d.synthetic import generate_problem, rotation_errors_deg
 
 
-def witness_energy(result, problem, bins, sigma_deg):
+def witness_energy(result, problem, bins, sigma_deg, tolerance):
     labels = result.coarse_labels
     if labels.shape != (problem.num_nodes,) or np.any(labels < 0) or np.any(labels >= bins):
         raise RuntimeError("invalid coarse-label witness")
@@ -37,13 +36,11 @@ def witness_energy(result, problem, bins, sigma_deg):
         raise RuntimeError("reported primal does not match the coarse-label witness")
     if result.upper_bound < score - 1e-8:
         raise RuntimeError("upper bound lies below the witness energy")
-    if result.certified_optimal and result.upper_bound - score > 1.01e-6:
-        raise RuntimeError("certification flag contradicts the reported gap")
-    if result.certified_within_tolerance and not (
+    if result.certified and not (
         result.upper_bound - score <= 1.01e-6
-        or score >= (1.0 - result.relative_gap_tolerance) * result.upper_bound - 1e-8
+        or score >= (1.0 - tolerance) * result.upper_bound - 1e-8
     ):
-        raise RuntimeError("relative certificate contradicts the reported bound")
+        raise RuntimeError("certificate flag contradicts the reported bound")
     return float(score)
 
 
@@ -113,7 +110,6 @@ def main():
                         threshold_deg=args.threshold,
                         budget_s=args.budget,
                         wall_limit_s=args.wall_limit,
-                        relative_gap_tolerance=args.relative_gap,
                         max_nodes=args.max_nodes,
                         num_threads=args.threads,
                         certification_backend=args.backend,
@@ -139,45 +135,19 @@ def main():
                             certification_device=args.device,
                             strict_pruning=args.strict_pruning,
                         )
-                        score = witness_energy(result, p, args.bins, args.threshold)
+                        score = witness_energy(result, p, args.bins, args.threshold, args.relative_gap)
                         entry.update(
                             num_edges=len(p.edges),
                             actual_outlier_ratio=float(1.0 - p.inlier_mask.mean()),
-                            certified=result.certified_within_tolerance,
-                            certified_exact=result.certified_optimal,
-                            termination=result.termination,
+                            certified=bool(result.certified),
                             energy=score,
-                            upper_bound=result.upper_bound,
-                            absolute_gap=result.absolute_gap,
-                            relative_gap=result.relative_gap,
+                            upper_bound=float(result.upper_bound),
                             median_error_deg=float(np.median(rotation_errors_deg(result.angles, p.gt_angles))),
                             coarse_labels=result.coarse_labels.tolist(),
                             timing=result.timing,
                         )
-                        if result.progressive_report is not None:
-                            prog = result.progressive_report
-                            init = prog["initial"]
-                            entry.update(
-                                retained_certified=bool(init["certified"]),
-                                retained_score=float(init["score"]),
-                                retained_upper=float(init["upper"]),
-                            )
-                            if "initial_domains" in prog and "domains" in prog:
-                                entry.update(
-                                    initial_choices=int(prog["initial_domains"].sum()),
-                                    final_choices=int(prog["domains"].sum()),
-                                )
-                            if prog.get("rounds"):
-                                last = prog["rounds"][-1]
-                                entry["strict_pruning_proved"] = bool(last.get("strict_pruning_proved", False))
-                        if result.difference_nodes is not None:
-                            entry.update(
-                                difference_nodes=list(result.difference_nodes),
-                                difference_upper_bounds=result.difference_upper_bounds.tolist(),
-                                strictly_excluded=int(np.sum(result.difference_upper_bounds < score - 1e-6)),
-                            )
                     except Exception as exc:
-                        entry.update(certified=False, termination="error", error=str(exc))
+                        entry.update(certified=False, error=str(exc))
                     entry["wall_s"] = time.perf_counter() - start
                     entry["met_target"] = bool(entry["certified"] and entry["wall_s"] <= args.wall_limit)
                     total += 1
@@ -185,11 +155,11 @@ def main():
                     within_target += int(entry["met_target"])
                     output.write(json.dumps(entry, allow_nan=False) + "\n")
                     output.flush()
-                    gap = f"{entry['relative_gap']:.3%}" if "relative_gap" in entry else "n/a"
+                    status = "certified" if entry["certified"] else "uncertified"
+                    err = f"{entry['median_error_deg']:.2f}deg" if "median_error_deg" in entry else "error"
                     print(
                         f"{graph:10s} outliers={ratio:.2f} seed={seed}: "
-                        f"{entry['termination']}, relative_gap={gap}, "
-                        f"{entry['wall_s']:.3f}s",
+                        f"{status}, median_err={err}, {entry['wall_s']:.3f}s",
                         flush=True,
                     )
     print(f"Certified {certified}/{total}; within {args.wall_limit:g}s: {within_target}/{total}; saved {args.out}")

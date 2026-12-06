@@ -14,7 +14,7 @@ def test_noise_free_triangle():
     est = np.rad2deg((res.angles - res.angles[0]) % (2 * np.pi))
     assert np.allclose(est, [0.0, 10.0, 30.0], atol=0.1)
     assert res.inlier_mask.all()
-    assert res.certified_within_tolerance
+    assert res.certified
 
 
 @pytest.mark.parametrize("graph", ["full", "sparse", "sequential"])
@@ -24,7 +24,7 @@ def test_clean_graphs(graph):
     assert res.angles.shape == (30,)
     assert res.inlier_mask.shape == (len(p.edges),)
     assert np.median(rotation_errors_deg(res.angles, p.gt_angles)) < 1.0
-    assert res.certified_within_tolerance
+    assert res.certified
 
 
 def test_high_outlier_rate():
@@ -94,19 +94,25 @@ def test_default_progressive_falls_back_to_cycle_without_torch(monkeypatch):
     p = generate_problem(15, "sparse", noise_deg=2.0, outlier_ratio=0.4, seed=7)
     with pytest.warns(RuntimeWarning, match="falling back to native C\\+\\+ 'cycle'"):
         res = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_threads=2)
-    assert res.progressive_report is None
-    assert res.certified_within_tolerance
+    assert "progressive_ms" not in res.timing
+    assert res.certified
     assert np.median(rotation_errors_deg(res.angles, p.gt_angles)) < 2.0
 
 
-def test_default_progressive_populates_report_when_torch_is_available():
+def test_default_progressive_certifies_when_torch_is_available():
     pytest.importorskip("torch")
     pytest.importorskip("scipy")
     pytest.importorskip("threadpoolctl")
     p = generate_problem(20, "sparse", noise_deg=2.0, outlier_ratio=0.6, seed=0)
-    res = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles,
-                           certification_device="cpu", num_threads=2, bnb_time_budget_s=15.0)
-    assert res.progressive_report is not None
-    assert "initial" in res.progressive_report
-    assert res.certified_within_tolerance
-    assert np.median(rotation_errors_deg(res.angles, p.gt_angles)) < 2.0
+    pruned = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles,
+                              certification_device="cpu", num_threads=2,
+                              bnb_time_budget_s=15.0, retained_only=True)
+    assert "progressive_ms" in pruned.timing
+    assert pruned.certified
+    assert np.median(rotation_errors_deg(pruned.angles, p.gt_angles)) < 2.0
+
+    full = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles,
+                            certification_device="cpu", num_threads=2, bnb_time_budget_s=15.0)
+    assert "progressive_ms" in full.timing
+    assert full.certified
+    assert np.median(rotation_errors_deg(full.angles, p.gt_angles)) < 2.0
