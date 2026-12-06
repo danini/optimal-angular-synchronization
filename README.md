@@ -224,10 +224,11 @@ with `OPTROT1D_BUILD_PYTHON=OFF` and link the `optrot1d` target.
 
 ### Synthetic accuracy evaluation (Fig. 2 of the paper)
 
-Requires `pip install ".[bench]"`. Compares **Ours** against **ℓ₁-IRLS**
-(Chatterjee & Govindu 2013), **Spectral** (Singer 2011), **CEMP** (Lerman & Shi
-2022), **CircReg** (Pan et al. 2024) and **GNC** (Yang et al. 2020), all
-implemented in `benchmarks/baselines.py`.
+Requires `pip install ".[bench]"`. Compares our three variants (**Ours-MRF**,
+**Ours-Pruned**, and **Ours-Full**) against **ℓ₁-IRLS** (Chatterjee & Govindu
+2013), **Spectral** (Singer 2011), **CEMP** (Lerman & Shi 2022), **CircReg**
+(Pan et al. 2024) and **GNC** (Yang et al. 2020), all implemented in
+`benchmarks/baselines.py`.
 
 | sweep | varied parameter | fixed |
 |---|---|---|
@@ -250,7 +251,8 @@ python benchmarks/plot_synthetic.py --results results/synthetic --out results/sy
 ```
 
 Pass `--backend cycle` or `--device cpu` to select the solver backend and
-device, and `--budget` to change the per-instance certification budget.
+device, and `--pruned-budget` / `--full-budget` to override the per-instance
+certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 
 ### Certification benchmark
 

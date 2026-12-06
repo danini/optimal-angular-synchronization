@@ -16,6 +16,22 @@ import pyoptrot1d
 from pyoptrot1d.synthetic import generate_problem, rotation_errors_deg
 
 
+def _warmup_cuda(device):
+    """Initialize CUDA and cuBLAS once so timings do not charge cold startup to the first GPU call."""
+    if device == "cpu":
+        return
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            a = torch.eye(4, device="cuda")
+            _ = a @ a
+            torch.linalg.eigvalsh(a)
+            torch.cuda.synchronize()
+    except ImportError:
+        pass
+
+
 def summarize(title, problem, result, *, show_certified=False):
     errors = rotation_errors_deg(result.angles, problem.gt_angles)
     precision = float(np.mean(problem.inlier_mask[result.inlier_mask])) if result.inlier_mask.any() else 0.0
@@ -56,6 +72,8 @@ def main():
         f"outliers={int(np.sum(~problem.inlier_mask))} ({args.outliers:.0%})",
         flush=True,
     )
+
+    _warmup_cuda(args.device)
 
     # 1. MRF (without BnB)
     mrf = pyoptrot1d.solve(

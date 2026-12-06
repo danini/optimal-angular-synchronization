@@ -227,7 +227,6 @@ def solve(
     verbose : bool
         Print per-stage progress from the C++ engine.
     """
-    start = time.perf_counter()
     if certification_backend not in ("progressive", "cycle"):
         raise ValueError("certification_backend must be 'progressive' or 'cycle'")
     if (strict_pruning or retained_only) and certification_backend != "progressive":
@@ -274,6 +273,7 @@ def solve(
         from ._core import refine_coarse_labels
 
         resolved_device = _resolve_device(certification_device)
+        start = time.perf_counter()
         deadline = start + bnb_time_budget_s
         proof = certify_progressive(
             n,

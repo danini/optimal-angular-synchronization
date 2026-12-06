@@ -10,12 +10,19 @@ retain their measurements.
 
 import argparse
 import hashlib
+from importlib.machinery import EXTENSION_SUFFIXES
 import json
 import math
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
+
+# Prefer a native module built in this checkout when running directly from source.
+_source = Path(__file__).resolve().parents[1] / "python"
+if any((_source / "pyoptrot1d" / ("_core" + suffix)).is_file() for suffix in EXTENSION_SUFFIXES):
+    sys.path.insert(0, str(_source))
 
 import pyoptrot1d
 from pyoptrot1d.synthetic import generate_problem, rotation_errors_deg

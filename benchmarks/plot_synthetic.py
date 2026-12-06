@@ -18,6 +18,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 STYLE = {
+    "Ours-Full": dict(color="#d62728", marker="o", zorder=12, linewidth=2.2),
+    "Ours-Pruned": dict(color="#e377c2", marker="h", linestyle="--", zorder=11, linewidth=1.9),
+    "Ours-MRF": dict(color="#17becf", marker="x", linestyle=":", zorder=10, linewidth=1.8),
     "Ours": dict(color="#d62728", marker="o", zorder=10, linewidth=2.2),
     "L1-IRLS": dict(color="#1f77b4", marker="s"),
     "Spectral": dict(color="#2ca02c", marker="^"),
@@ -25,7 +28,12 @@ STYLE = {
     "CircReg": dict(color="#ff7f0e", marker="v"),
     "GNC": dict(color="#8c564b", marker="P"),
 }
-LABELS = {"L1-IRLS": r"$\ell_1$-IRLS"}
+LABELS = {
+    "Ours-Full": "Ours (full)",
+    "Ours-Pruned": "Ours (pruned)",
+    "Ours-MRF": "Ours (MRF)",
+    "L1-IRLS": r"$\ell_1$-IRLS",
+}
 GRAPHS = [("full", "Fully connected"), ("sparse", "Sparse"), ("sequential", "Sequential")]
 ROWS = [
     ("outlier", "Outlier ratio (%)", True, "Outlier sweep\n" + r"($\sigma_{\mathrm{noise}}=2°$)"),
@@ -43,8 +51,8 @@ def plot_panel(ax, results, percent, y_top):
         ys = [np.mean([r["median_error"] for r in results[method][x]]) for x in xs]
         xs = [float(x) * (100 if percent else 1) for x in xs]
         ax.plot(xs, ys, label=LABELS.get(method, method), markersize=4,
-                linewidth=style.get("linewidth", 1.8), color=style["color"],
-                marker=style["marker"], zorder=style.get("zorder", 5))
+                linewidth=style.get("linewidth", 1.8), linestyle=style.get("linestyle", "-"),
+                color=style["color"], marker=style["marker"], zorder=style.get("zorder", 5))
     ax.set_ylim(0, y_top)
     ax.grid(True, alpha=0.3)
 
