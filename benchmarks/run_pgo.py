@@ -20,6 +20,7 @@ from concurrent.futures import ProcessPoolExecutor
 import hashlib
 from importlib.machinery import EXTENSION_SUFFIXES
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -96,7 +97,7 @@ AUC_THRESHOLDS = (3.0, 5.0, 10.0)
 CLASSIFY_TAU_DEG = 5.0
 
 OURS_PARAMS = dict(
-    inlier_threshold_deg=5.0,
+    inlier_threshold_deg=3.5,
     num_levels=12,
     classification_threshold_deg=20.0,
     bridge_components=True,
@@ -560,13 +561,9 @@ def run_dataset(
                 prec = np.mean([r["precision"] for r in ok])
                 rec = np.mean([r["recall"] for r in ok])
                 t = np.mean([r["time"] for r in ok])
-                cert_str = ""
-                if "certified" in ok[0]:
-                    cert = sum(bool(r["certified"]) for r in ok)
-                    cert_str = f"  cert={cert}/{len(ok)}"
                 print(
                     f"   f={frac:<4g} {m:<11} med={med:6.2f}deg  mean={mean:6.2f}deg  "
-                    f"P/R={prec:.2f}/{rec:.2f}  t={t:6.2f}s{cert_str}",
+                    f"P/R={prec:.2f}/{rec:.2f}  t={t:6.2f}s",
                     flush=True,
                 )
             else:
@@ -721,6 +718,12 @@ def main():
         help="time budget (s) for Ours-Full (default: 300s, or 10s with --quick)",
     )
     ap.add_argument(
+        "--threshold",
+        type=float,
+        default=OURS_PARAMS["inlier_threshold_deg"],
+        help="inlier threshold tau (deg) for Ours variants (default: 3.5)",
+    )
+    ap.add_argument(
         "--relative-gap",
         type=float,
         default=0.01,
@@ -763,6 +766,8 @@ def main():
         help="BnB time budgets (s) for --certification",
     )
     args = ap.parse_args()
+
+    OURS_PARAMS["inlier_threshold_deg"] = args.threshold
 
     if args.methods is None:
         methods = [m for m in ALL_METHODS if not (args.backend == "cycle" and m == "Ours-Pruned")]
@@ -810,7 +815,14 @@ def main():
     )
 
     all_results = {}
-    executor = ProcessPoolExecutor(args.jobs) if args.jobs > 1 else None
+    # Use 'spawn' rather than Linux's default 'fork': the parent initializes CUDA,
+    # PyTorch, and OpenMP thread pools before submitting baseline jobs, and forking
+    # a multi-threaded CUDA/OpenMP process deadlocks child workers.
+    executor = (
+        ProcessPoolExecutor(args.jobs, mp_context=multiprocessing.get_context("spawn"))
+        if args.jobs > 1
+        else None
+    )
     try:
         for name in datasets:
             if args.levels is not None:
