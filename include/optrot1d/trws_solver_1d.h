@@ -10,13 +10,15 @@
 #include <random>
 #include <iostream>
 #include <iomanip>
+#include <limits>
+#include <tuple>
 
 /**
  * TRW-S solver for 1D rotation averaging MRF.
  *
  * Computes both:
  *   - Primal (integer assignment) via MAP decoding from beliefs
- *   - Dual (LP relaxation upper bound) via message normalization offsets
+ *   - Dual (LP relaxation upper bound) via reparameterized factor maxima
  *
  * When primal == dual, the solution is CERTIFIED GLOBALLY OPTIMAL.
  *
@@ -106,13 +108,10 @@ public:
                     best.assignment = assignment;
                 }
 
-                // Compute dual via both methods, take the tighter (smaller) one
-                double dual_unnorm = compute_dual_unnormalized(rank);
-                double dual_recursive = compute_dual_recursive(rank);
-                // The valid dual is the MINIMUM of all valid upper bounds
-                double dual = std::min(dual_unnorm, per_edge_bound_);
-                if (dual_recursive >= primal - 1e-6)  // recursive bound is valid
-                    dual = std::min(dual, dual_recursive);
+                // Any messages define an energy-preserving reparameterization.
+                // Evaluate its factor maxima directly; message offsets alone
+                // are not a valid bound for these update equations.
+                double dual = std::min(compute_dual(), per_edge_bound_);
                 if (dual < best.dual) best.dual = dual;
 
                 if (verbose_ && (iter < 3 || iter == max_iter_ - 1 || (iter + 1) % 20 == 0)) {
@@ -131,17 +130,15 @@ public:
 
         // Compute gap and certification
         best.gap = (best.dual - best.primal) / std::max(1.0, std::abs(best.primal));
-        best.certified_optimal = (best.gap < 0.01);
+        best.certified_optimal = best.dual - best.primal <= 1e-6;
 
         // Decode angles
         double bin_width = 2.0 * M_PI / K_;
         for (auto& [cam, bin] : best.assignment)
             best.angles[cam] = bin_width * (bin + 0.5);
 
-        // Arc consistency check
-        best.arc_inconsistent_edges = check_arc_consistency(best.assignment);
-        if (best.arc_inconsistent_edges == 0)
-            best.certified_optimal = true;
+        // Kept for source compatibility. Certification uses the actual gap.
+        best.arc_inconsistent_edges = best.certified_optimal ? 0 : -1;
 
         return best;
     }
@@ -362,192 +359,38 @@ private:
         return energy;
     }
 
-    /**
-     * Compute LP dual via recursive offset propagation (from 3D code).
-     * C[out] = msg_offset_[out] + sum_incoming - C[in]
-     * dual = sum_i [max_v belief(v) + sum_j C[j->i]]
-     */
-    double compute_dual_recursive(const std::vector<int>& rank) const {
-        int nd = directed_edges_.size();
-        std::vector<double> C(nd, 0.0);
-
-        // Sort by rank
-        std::vector<int> order(N_);
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(),
-                  [&](int a, int b) { return rank[a] < rank[b]; });
-
-        auto propagate = [&](int cam, bool forward) {
-            int nb_s = nb_offset_[cam], nb_e = nb_offset_[cam + 1];
-            double sum_in = 0;
-            for (int n = nb_s; n < nb_e; n++)
-                sum_in += C[nb_in_edge_[n]];
-            int my_rank = rank[cam];
-            for (int n = nb_s; n < nb_e; n++) {
-                int ni = nb_cam_[n];
-                int ni_rank = rank[ni];
-                if (forward && ni_rank <= my_rank) continue;
-                if (!forward && ni_rank >= my_rank) continue;
-                int oe = nb_out_edge_[n];
-                int ie = nb_in_edge_[n];
-                C[oe] = msg_offset_[oe] + sum_in - C[ie];
-            }
-        };
-
-        for (int cam : order) propagate(cam, true);
-        for (int i = N_ - 1; i >= 0; i--) propagate(order[i], false);
-
-        double dual = 0;
-        std::vector<double> bel(K_);
-        for (int cam = 0; cam < N_; cam++) {
-            std::fill(bel.begin(), bel.end(), 0.0);
-            double csum = 0;
-            for (int n = nb_offset_[cam]; n < nb_offset_[cam + 1]; n++) {
-                const double* m = msg_ptr(nb_in_edge_[n]);
-                for (int b = 0; b < K_; b++) bel[b] += m[b];
-                csum += C[nb_in_edge_[n]];
-            }
-            if (cam == fixed_cam_)
-                dual += bel[fixed_bin_] + csum;
-            else
-                dual += *std::max_element(bel.begin(), bel.end()) + csum;
-        }
-        return dual;
-    }
-
-    /**
-     * Compute LP dual via an independent unnormalized forward+backward pass.
-     *
-     * This re-runs TRW-S from zero WITHOUT normalizing messages.
-     * The resulting beliefs directly give the LP dual:
-     *   dual = sum_i max_v belief_i(v)
-     *
-     * This avoids the fragile offset-tracking of the recursive method.
-     * It's slightly slower (one extra pass) but numerically robust.
-     */
-    double compute_dual_unnormalized(const std::vector<int>& rank) const {
-        int nd = directed_edges_.size();
-        std::vector<double> umsg((int64_t)nd * K_, 0.0);
-        auto up = [&](int ei) -> double* { return umsg.data() + (int64_t)ei * K_; };
-        auto ucp = [&](int ei) -> const double* { return umsg.data() + (int64_t)ei * K_; };
-
-        std::vector<double> bel(K_), inc(K_);
-
-        auto update = [&](int cam, bool forward) {
-            int nb_s = nb_offset_[cam], nb_e = nb_offset_[cam + 1];
-            int my_rank = rank[cam];
-
-            std::fill(bel.begin(), bel.end(), 0.0);
-            for (int n = nb_s; n < nb_e; n++) {
-                const double* m = ucp(nb_in_edge_[n]);
-                for (int b = 0; b < K_; b++) bel[b] += m[b];
-            }
-            if (cam == fixed_cam_) {
-                std::fill(bel.begin(), bel.end(), -1e10);
-                bel[fixed_bin_] = 0.0;
-            }
-
-            for (int n = nb_s; n < nb_e; n++) {
-                int ni = nb_cam_[n];
-                int ni_rank = rank[ni];
-                if (forward && ni_rank <= my_rank) continue;
-                if (!forward && ni_rank >= my_rank) continue;
-
-                int oe = nb_out_edge_[n], ie = nb_in_edge_[n];
-                double r = rho_[oe];
-                const double* mi = ucp(ie);
-                for (int b = 0; b < K_; b++) inc[b] = bel[b] - mi[b];
-
-                double baseline = *std::max_element(inc.begin(), inc.end());
-                double* nm = up(oe);
-                std::fill(nm, nm + K_, baseline);
-
-                for (auto& [va, vb, w] : edge_compat_[oe]) {
-                    double score = inc[va] + r * w;
-                    if (score > nm[vb]) nm[vb] = score;
-                }
-                // NO normalization — this is the key difference
-            }
-        };
-
-        // Sort by rank for correct ordering
-        std::vector<int> order(N_);
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(),
-                  [&](int a, int b) { return rank[a] < rank[b]; });
-
-        for (int cam : order) update(cam, true);
-        for (int i = N_ - 1; i >= 0; i--) update(order[i], false);
-
-        // Dual = sum_i max_v unnormalized_belief_i(v)
-        double dual = 0;
-        for (int cam = 0; cam < N_; cam++) {
-            std::fill(bel.begin(), bel.end(), 0.0);
-            for (int n = nb_offset_[cam]; n < nb_offset_[cam + 1]; n++) {
-                const double* m = ucp(nb_in_edge_[n]);
-                for (int b = 0; b < K_; b++) bel[b] += m[b];
-            }
-            if (cam == fixed_cam_)
-                dual += bel[fixed_bin_];
-            else
-                dual += *std::max_element(bel.begin(), bel.end());
-        }
-        return dual;
-    }
-
-    /**
-     * Check arc consistency: for each edge, verify the decoded (l_i*, l_j*)
-     * pair maximizes the reparameterized joint potential.
-     * If ALL edges pass, the LP relaxation is EXACTLY solved.
-     */
-    int check_arc_consistency(const std::unordered_map<int, int>& assignment) const {
-        int inconsistent = 0;
-
-        // Compute beliefs for all nodes
-        std::vector<std::vector<double>> gamma(N_, std::vector<double>(K_, 0.0));
-        for (int cam = 0; cam < N_; cam++) {
-            for (int n = nb_offset_[cam]; n < nb_offset_[cam + 1]; n++) {
-                const double* m = msg_ptr(nb_in_edge_[n]);
-                for (int b = 0; b < K_; b++) gamma[cam][b] += m[b];
-            }
-            if (cam == fixed_cam_) {
-                for (int b = 0; b < K_; b++)
-                    if (b != fixed_bin_) gamma[cam][b] = -1e30;
-            }
-        }
-
-        for (int k = 0; k < num_undirected_; k++) {
-            int i = directed_edges_[2 * k].first;
-            int j = directed_edges_[2 * k].second;
-            int li = assignment.at(i);
-            int lj = assignment.at(j);
-            double r = rho_[2 * k];
-
-            // Value at decoded assignment
-            double val_decoded = gamma[i][li] + gamma[j][lj];
-            for (auto& [va, vb, w] : edge_compat_[2 * k])
-                if (va == li && vb == lj) { val_decoded += r * w; break; }
-
-            // Best value over all pairs
-            double val_best = -1e30;
-            for (int a = 0; a < K_; a++) {
-                double gi = gamma[i][a];
-                if (gi < -1e20) continue;
-                // Best from zero-weight pairs
-                double best_gj = *std::max_element(gamma[j].begin(), gamma[j].end());
-                if (gi + best_gj > val_best) val_best = gi + best_gj;
-                // Best from nonzero-weight pairs
-                for (auto& [va, vb, w] : edge_compat_[2 * k]) {
-                    if (va == a) {
-                        double v = gi + gamma[j][vb] + r * w;
-                        if (v > val_best) val_best = v;
-                    }
+    double compute_dual() const {
+        double dual = 0, magnitude = 0;
+        std::vector<double> belief(K_, 0.0);
+        for (int i = 0; i < N_; ++i) {
+            std::fill(belief.begin(), belief.end(), 0.0);
+            for (int n = nb_offset_[i]; n < nb_offset_[i + 1]; ++n) {
+                const double* message = msg_ptr(nb_in_edge_[n]);
+                for (int a = 0; a < K_; ++a) {
+                    belief[a] += message[a]; magnitude += std::abs(message[a]);
                 }
             }
-
-            if (val_best > val_decoded + 1e-4)
-                inconsistent++;
+            double mx = i == fixed_cam_ ? belief[fixed_bin_] :
+                        *std::max_element(belief.begin(), belief.end());
+            dual += mx; magnitude += std::abs(mx);
         }
-        return inconsistent;
+        for (int e = 0; e < num_undirected_; ++e) {
+            auto [i, j] = directed_edges_[2 * e];
+            const double* mi = msg_ptr(2 * e + 1);
+            const double* mj = msg_ptr(2 * e);
+            double amax = -std::numeric_limits<double>::infinity();
+            double bmax = amax;
+            for (int a = 0; a < K_; ++a) {
+                if (i != fixed_cam_ || a == fixed_bin_) amax = std::max(amax, -mi[a]);
+                if (j != fixed_cam_ || a == fixed_bin_) bmax = std::max(bmax, -mj[a]);
+            }
+            double mx = amax + bmax;
+            for (auto [a, b, w] : edge_compat_[2 * e]) {
+                if ((i == fixed_cam_ && a != fixed_bin_) || (j == fixed_cam_ && b != fixed_bin_)) continue;
+                mx = std::max(mx, w - mi[a] - mj[b]);
+            }
+            dual += mx; magnitude += std::abs(mx);
+        }
+        return dual + 128 * std::numeric_limits<double>::epsilon() * (1 + magnitude);
     }
 };

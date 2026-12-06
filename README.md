@@ -10,18 +10,25 @@ fraction of which may be gross outliers. It is the core of gravity-aligned
 structure-from-motion, multi-way point-cloud registration, planar pose-graph
 SLAM and in-plane alignment in cryo-EM.
 
-The solver discretises the circle, formulates the maximum-consensus problem as a
-pairwise MRF and solves it by **branch-and-bound** with ICM-guided label pruning
-and a node-constrained upper bound. Binary graph cuts then refine the bins to
-sub-degree resolution and IRLS polishes the angles on the recovered inliers.
+The solver discretises the circle into *K* bins and formulates the
+maximum-consensus problem as a pairwise circulant MRF. It certifies the
+coarse-grid solution using a **progressive certification** pipeline (one-hot
+moment bounds on the ICM-retained box combined with full-grid Fourier,
+shared-reference, pair-split, rotated-fusion, and conflict-window exterior
+bounds, with a zero-dependency C++ circular-difference branch-and-bound
+fallback). Binary graph cuts then refine the bins to sub-degree resolution and
+IRLS polishes the angles on the recovered inliers.
 
-The repository contains
+The repository contains:
 
 * **the engine**: a header-only C++17 library (`include/optrot1d/`) with
-  Python bindings (`pyoptrot1d`);
-* **the synthetic evaluation** of the paper (Fig. 2): our solver against
-  ℓ₁-IRLS, Spectral, CEMP, CircReg and GNC on fully connected, sparse and
-  sequential graphs under outlier, noise and gravity-noise sweeps.
+  pybind11 bindings (`pyoptrot1d._core`) and the progressive Python certifier
+  (`pyoptrot1d._certification`);
+* **synthetic evaluation (Fig. 2)**: our solver against ℓ₁-IRLS, Spectral,
+  CEMP, CircReg and GNC on fully connected, sparse and sequential graphs under
+  outlier, noise and gravity-noise sweeps;
+* **certification benchmark**: end-to-end full-grid certification evaluation
+  with independent witness verification.
 
 ---
 
@@ -35,41 +42,43 @@ The repository contains
 | C++ compiler | C++17 (GCC ≥ 8, Clang ≥ 7) |
 | CMake | ≥ 3.18 (installed automatically by `pip` if missing) |
 | Eigen 3 | optional — downloaded automatically if not found |
-| OpenMP | optional — parallelises branch-and-bound |
+| OpenMP | optional — parallelises C++ branch-and-bound and graph cuts |
+| PyTorch (CUDA or CPU) | optional — enables the default `"progressive"` certifier (falls back to C++ `"cycle"` BnB if absent) |
 
 ### Install with pip
 
 ```bash
 git clone https://github.com/danini/optimal-angular-synchronization.git
 cd optimal-angular-synchronization
+
+# Core C++ engine (NumPy only; automatically uses C++ cycle BnB)
 python -m pip install .
+
+# Recommended: include PyTorch + SciPy for the default progressive certifier (CUDA or CPU)
+python -m pip install ".[gpu]"
+
+# Add benchmark plotting and pytest
+python -m pip install ".[gpu,bench,test]"
 ```
 
-This compiles the C++ engine and installs the `pyoptrot1d` package (its only
-runtime dependency is NumPy). To also run the benchmarks and the tests:
+Verify the installation:
 
 ```bash
-python -m pip install ".[bench,test]"     # adds SciPy, Matplotlib, pytest
-```
-
-Check the installation:
-
-```bash
-python -m pytest -q                       # 10 tests, a few seconds
+python -m pytest -q
 python examples/quickstart.py
 ```
 
 <details>
 <summary>Platform notes</summary>
 
-* **Ubuntu / Debian**: `sudo apt install build-essential libeigen3-dev` gives a
-  compiler, Eigen and OpenMP (part of GCC).
+* **Ubuntu / Debian**: `sudo apt install build-essential libeigen3-dev` provides a
+  compiler, Eigen and OpenMP.
 * **macOS**: install the Xcode command-line tools (`xcode-select --install`).
-  Apple Clang ships without OpenMP, so the package builds without it and
-  branch-and-bound runs single-threaded; results are identical, only slower.
-* **No internet during the build**: install Eigen system-wide (e.g.
-  `libeigen3-dev`, `brew install eigen`), otherwise CMake downloads it.
-* **Development install**: `python -m pip install -e . --no-build-isolation`
+  Apple Clang ships without OpenMP, so the package builds single-threaded;
+  results are identical, only slower.
+* **Offline build**: install Eigen system-wide (`libeigen3-dev` / `brew install eigen`),
+  otherwise CMake downloads it during the build.
+* **Editable install**: `python -m pip install -e . --no-build-isolation`
   (requires `scikit-build-core` and `pybind11` in the environment).
 
 </details>
@@ -84,23 +93,33 @@ import pyoptrot1d
 
 # Graph with N = 4 nodes; rel_angles[k] ≈ θ_j − θ_i (radians) for edges[k] = (i, j).
 edges = [(0, 1), (1, 2), (2, 3), (0, 2), (1, 3), (0, 3)]
-rel_angles = np.deg2rad([30.0, 45.0, 60.0, 75.0, 105.0, 200.0])   # the last one is an outlier
+rel_angles = np.deg2rad([30.0, 45.0, 60.0, 75.0, 105.0, 200.0])  # last edge is an outlier
 
 result = pyoptrot1d.solve(num_nodes=4, edges=edges, rel_angles=rel_angles)
 
-print(np.rad2deg(result.angles))   # ≈ [0, 30, 75, 135], up to a global rotation
-print(result.inlier_mask)          # [ True  True  True  True  True False]
+print(np.rad2deg(result.angles))      # ≈ [0, 30, 75, 135], up to a global rotation
+print(result.inlier_mask)             # [ True  True  True  True  True False]
+print(result.certified_within_tolerance, result.relative_gap)
 ```
 
-A larger example with a ground-truth comparison, `examples/quickstart.py`, solves
-a fully connected 50-node graph (1225 measurements, 60 % outliers):
+`examples/quickstart.py` solves a synthetic sparse graph using the default
+progressive backend (automatically selecting CUDA when available, CPU
+otherwise, or falling back to native C++ `"cycle"` BnB if PyTorch is not
+installed):
 
-```
-$ python examples/quickstart.py
-edges: 1225  (outliers: 735)
-angular error: median 0.30 deg, max 1.00 deg
-inlier precision 0.870, recall 1.000
-runtime: 10.75 s
+```bash
+# Default 20-node sparse graph with 60% outliers
+python examples/quickstart.py
+
+# 100-node sparse graph with 70% outliers (certifies full 64-bin grid within 1%)
+python examples/quickstart.py --nodes 100 --outliers 0.7 --seed 1000 --budget 300
+
+# 100-node sparse graph with 80% outliers and strict pruning diagnostics
+python examples/quickstart.py --nodes 100 --outliers 0.8 --seed 1027 --budget 300 --strict-pruning
+
+# Force CPU or the zero-dependency native C++ cycle branch-and-bound backend
+python examples/quickstart.py --device cpu
+python examples/quickstart.py --backend cycle
 ```
 
 ---
@@ -111,39 +130,58 @@ runtime: 10.75 s
 
 | argument | default | meaning |
 |---|---|---|
-| `num_nodes` | — | number of nodes N |
-| `edges` | — | sequence of `(i, j)` with 0 ≤ i, j < N |
-| `rel_angles` | — | measured θ_j − θ_i in radians (any range; wrapped to [0, 2π)) |
-| `inlier_threshold_deg` | `5.0` | inlier threshold τ of the consensus objective; also sets the kernel width σ = τ |
-| `num_bins` | `64` | grid size K (power of two ≥ 8), independent of τ; bin width α = 360°/K. Warns if τ + α > max(α, 3σ) (Proposition 1) |
-| `num_levels` | `12` | total resolution levels (log₂K coarse + binary refinements); final resolution 360°/2^`num_levels` for any K (12 → 0.09°) |
-| `classification_threshold_deg` | `20.0` | residual cutoff for the returned inlier mask and the IRLS inlier set |
-| `bnb_time_budget_s` | `10.0` | wall-clock budget of branch-and-bound |
-| `bnb_max_nodes` | `5_000_000` | node budget of branch-and-bound |
-| `num_threads` | `0` | threads for branch-and-bound and the graph-cut stage; `0` uses the OpenMP default (`OMP_NUM_THREADS`, else all cores) |
-| `skip_bnb` | `False` | skip branch-and-bound (faster) and keep the multi-start ICM / TRW-S labelling |
-| `use_irls` | `True` | polish the angles with L1-ADMM + Geman–McClure IRLS on the inliers |
-| `verbose` | `False` | print per-stage progress |
+| `num_nodes` | — | number of nodes *N* |
+| `edges` | — | sequence of `(i, j)` with 0 ≤ *i*, *j* < *N* |
+| `rel_angles` | — | measured θ_j − θ_i in radians (wrapped to [0, 2π)) |
+| `inlier_threshold_deg` | `5.0` | inlier threshold τ of the consensus objective; also sets kernel width σ = τ |
+| `num_bins` | `64` | coarse grid size *K* (power of two ≥ 8), bin width α = 360°/*K*. Warns if τ + α > max(α, 3σ) (Proposition 1) |
+| `num_levels` | `12` | total resolution levels (log₂*K* coarse + binary graph-cut refinements; 12 → 0.09°) |
+| `classification_threshold_deg` | `20.0` | residual cutoff for `inlier_mask` and the IRLS inlier set |
+| `sigma_deg` | `-1.0` | Gaussian kernel width in degrees (negative uses `inlier_threshold_deg`) |
+| `bnb_time_budget_s` | `10.0` | wall-clock budget (seconds) for certification |
+| `bnb_max_nodes` | `5_000_000` | tree-node budget for the `"cycle"` backend |
+| `relative_gap_tolerance` | `0.01` | stop once a full-grid bound proves `energy >= (1 - tol) * optimum`; `0` requests absolute gap ≤ 10⁻⁶ |
+| `certification_backend` | `"progressive"` | `"progressive"` (default; falls back to `"cycle"` if Torch is not installed) or `"cycle"` (native C++ cycle BnB) |
+| `certification_device` | `"auto"` | `"auto"` (CUDA if available, else CPU), `"cuda"`, or `"cpu"` for `"progressive"` |
+| `strict_pruning` | `False` | with `"progressive"`, keep seeking strict optimum-preserving label exclusions after meeting the relative gap |
+| `num_threads` | `0` | parallel worker threads (`0` = OpenMP default for `"cycle"`, up to 6 for `"progressive"`) |
+| `skip_bnb` | `False` | skip certification search and keep the multi-start ICM / TRW-S labelling |
+| `use_irls` | `True` | polish angles with L1-ADMM + Geman–McClure IRLS on the recovered inliers |
+| `bridge_components` | `True` | reconnect inlier components split by classification |
+| `verbose` | `False` | print per-stage progress from the C++ engine |
 
-`Result` fields:
+### `Result` fields
 
 | field | type | meaning |
 |---|---|---|
-| `angles` | `(N,)` float | estimated angles in [0, 2π), up to a global rotation (node 0 anchors the gauge) |
-| `inlier_mask` | `(E,)` bool | edges whose residual is below `classification_threshold_deg` |
-| `edge_residuals` | `(E,)` float | circular residual of every edge (radians) |
-| `energy` | float | MRF energy of the returned labelling |
-| `timing` | dict | per-stage times in ms (`icm_ms`, `bnb_ms`, `graphcut_ms`, `irls_ms`, `total_ms`) and `bnb_nodes` |
+| `angles` | `(N,)` float | estimated absolute angles in [0, 2π) (node 0 anchors the gauge) |
+| `inlier_mask` | `(E,)` bool | edges with residual below `classification_threshold_deg` |
+| `edge_residuals` | `(E,)` float | circular residual of each edge (radians) |
+| `energy` | float | coarse-grid MRF objective of `coarse_labels` |
+| `coarse_labels` | `(N,)` int | coarse-grid witness prior to graph-cut and IRLS refinement |
+| `upper_bound`, `absolute_gap` | float | verified upper bound on the full coarse-grid optimum, and `upper_bound - energy` |
+| `relative_gap`, `relative_gap_tolerance` | float | `(upper_bound - energy) / upper_bound`, and the requested tolerance |
+| `certified_optimal` | bool | full-grid optimality proved to absolute tolerance 10⁻⁶ |
+| `certified_within_tolerance` | bool | full-grid certificate at `relative_gap_tolerance` (or absolute gap ≤ 10⁻⁶) |
+| `termination` | str | `optimal`, `gap_tolerance`, `time_limit`, `node_limit`, `bound_limit`, or `skipped` |
+| `difference_nodes`, `difference_upper_bounds` | pair and `(K,)` array, or `None` | when pair pricing ran, entry `d` bounds every full-grid assignment with `(label[B] - label[A]) % K == d` |
+| `progressive_report` | dict or `None` | stage report for `"progressive"` (`initial` covers the ICM-retained box; top-level `Result` fields cover the full grid) |
+| `timing` | dict | per-stage wall-clock timings in ms (`icm_ms`, `bnb_ms` / `progressive_ms`, `graphcut_ms`, `irls_ms`, `total_ms`) |
 
-**Branch-and-bound budget.** The solver first runs multi-start ICM and TRW-S on
-the discretised MRF and skips branch-and-bound when their primal–dual gap is
-below 0.5 % or TRW-S reports arc consistency. Otherwise branch-and-bound
-searches the ICM-pruned candidate labels within `bnb_time_budget_s` and
-`bnb_max_nodes`; when the budget runs out, the best labelling found so far is
-refined. The defaults (10 s, 5·10⁶ nodes) are the settings stated in the paper.
+**Certificate scope.** Every reported upper bound and certificate flag applies
+to the truncated-Gaussian MRF on the full *K*-bin coarse grid (every bound is
+independently checked in float64 with outward roundoff guards). Subsequent
+binary graph-cut refinement and IRLS produce continuous angles and do not
+inherit the discrete certificate. When the budget expires, the best coarse
+witness is still refined, while `certified_within_tolerance` remains `False`
+unless a valid full-grid bound meets the tolerance.
 
-**Baseline.** `pyoptrot1d.solve_irls_only(num_nodes, edges, rel_angles, sigma_deg=5.0)`
-runs L1-ADMM + Geman–McClure IRLS on all edges (the ℓ₁-IRLS baseline).
+**Additional entry points.**
+* `pyoptrot1d.certify_progressive(num_nodes, edges, rel_angles, ...)` runs the
+  progressive certifier directly and returns the detailed stage report
+  (`retained_only=True` certifies only the ICM-retained box).
+* `pyoptrot1d.solve_irls_only(num_nodes, edges, rel_angles, sigma_deg=5.0)`
+  runs the ℓ₁-IRLS baseline (L1-ADMM + Geman–McClure IRLS on all edges).
 
 ### Synthetic problems
 
@@ -151,33 +189,31 @@ runs L1-ADMM + Geman–McClure IRLS on all edges (the ℓ₁-IRLS baseline).
 from pyoptrot1d.synthetic import generate_problem, rotation_errors_deg
 
 p = generate_problem(num_nodes=50, graph="sparse", noise_deg=2.0,
-                     outlier_ratio=0.8, gravity_noise_deg=0.0, seed=1000)
+                     outlier_ratio=0.7, gravity_noise_deg=0.0, seed=1000)
 res = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles)
 print(np.median(rotation_errors_deg(res.angles, p.gt_angles)))
 ```
 
-`graph` is one of
-
-* `"full"`: all N(N−1)/2 pairs;
-* `"sparse"`: every node samples 20 of its incident edges (≈ 32 edges per node at N = 50);
-* `"sequential"`: slowly drifting angles, each node linked to the next 10 nodes.
-
-Outliers are uniform on [0, 2π), and every node keeps at least two inlier edges.
+`graph` is one of `"full"` (all *N*(*N*−1)/2 pairs), `"sparse"` (each node
+samples 20 incident edges), or `"sequential"` (slowly drifting angles, each
+node linked to the next 10). Outliers are uniform on [0, 2π), and every node
+keeps at least two inlier edges.
 
 ### C++
 
-The engine is header-only (Eigen required, OpenMP optional):
+The C++17 engine in `include/optrot1d/` is header-only (Eigen required, OpenMP
+optional):
 
 ```cpp
 #include "optrot1d/rotation_averaging_1d.h"
 
 std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}, {0, 2}};
-std::vector<double> rel_angles = {0.1, 0.2, 0.3};        // radians
+std::vector<double> rel_angles = {0.1, 0.2, 0.3};  // radians
 RotAvg1DResult res = solve_1d_rotation_averaging(3, edges, rel_angles);
-// res.angles (map node -> angle), res.inlier_mask, res.edge_errors
+// res.angles, res.inlier_mask, res.edge_errors, res.upper_bound, res.certified_within_tolerance
 ```
 
-Build the full example with
+Build the standalone C++ example:
 
 ```bash
 cmake -B build -DOPTROT1D_BUILD_PYTHON=OFF -DOPTROT1D_BUILD_EXAMPLES=ON
@@ -190,64 +226,99 @@ with `OPTROT1D_BUILD_PYTHON=OFF` and link the `optrot1d` target.
 
 ---
 
-## 4. Synthetic evaluation (Fig. 2 of the paper)
+## 4. Benchmarks
 
-Requires `pip install ".[bench]"`. Methods: **Ours**, **ℓ₁-IRLS** (Chatterjee &
-Govindu 2013), **Spectral** (Singer 2011), **CEMP** (Lerman & Shi 2022),
-**CircReg** (Pan et al. 2024) and **GNC** (Yang et al. 2020); the baselines are in
-`benchmarks/baselines.py`.
+### Synthetic accuracy evaluation (Fig. 2 of the paper)
+
+Requires `pip install ".[bench]"`. Compares **Ours** against **ℓ₁-IRLS**
+(Chatterjee & Govindu 2013), **Spectral** (Singer 2011), **CEMP** (Lerman & Shi
+2022), **CircReg** (Pan et al. 2024) and **GNC** (Yang et al. 2020), all
+implemented in `benchmarks/baselines.py`.
 
 | sweep | varied parameter | fixed |
 |---|---|---|
 | `outlier` | outlier ratio η ∈ {0, 0.1, …, 0.9} | noise 2° |
-| `noise` | noise σ ∈ {0.1, 0.25, 0.5, 1, 2, 3, 5, 7, 10}° | η = 50 % |
-| `gravity` | per-node gravity noise σ_grav ∈ {0, 0.5, 1, 2, 3, 5, 7, 10}° | η = 50 %, noise 2° |
-
-Each sweep runs on the three graph types with N = 50 nodes; instance *s* uses
-seed 1000 + *s*.
+| `noise` | noise σ ∈ {0.1, 0.25, 0.5, 1, 2, 3, 5, 7, 10}° | η = 50% |
+| `gravity` | per-node gravity noise σ_grav ∈ {0, 0.5, 1, 2, 3, 5, 7, 10}° | η = 50%, noise 2° |
 
 ```bash
-# fast check: every sweep and graph, 3 seeds, a few levels each
+# Fast check across all sweeps and graphs (3 seeds)
 python benchmarks/run_synthetic.py --quick
 
-# one sweep on one graph type
+# Single sweep on one graph topology
 python benchmarks/run_synthetic.py --sweep outlier --graph sparse --seeds 10
 
-# the full evaluation of the paper (50 seeds per level)
+# Full paper evaluation (50 seeds per level, N = 50)
 python benchmarks/run_synthetic.py --paper
 
-# plot the 3x3 grid (mean over seeds of the per-instance median error)
+# Plot the 3x3 Fig. 2 grid
 python benchmarks/plot_synthetic.py --results results/synthetic --out results/synthetic/benchmark_grid.pdf
 ```
 
-Results are written to `results/synthetic/<sweep>_sweep_<graph>.json`. Every
-entry holds the per-instance median, mean and maximum angular error (degrees)
-and the runtime (seconds). Useful options are `--methods Ours CircReg`,
-`--nodes 100`, `--levels 0.6 0.8`, `--noise`, `--outlier-ratio` and `--out-dir`.
+Pass `--backend cycle` or `--device cpu` to select the solver backend and
+device, and `--budget` to change the per-instance certification budget.
 
-**Runtime.** On fully connected 50-node graphs, our solver takes about 10–13 s
-per instance at a 10 s branch-and-bound budget, and the baselines take under 1 s.
-On a 10-core Intel i9-10900K, `--quick` (90 instances) takes about 15 minutes.
-`--paper` (4,050 instances) takes about 12 hours, so we recommend running it as
-parallel jobs, one `--sweep`/`--graph` combination per job.
+### Certification benchmark
+
+`benchmarks/run_certification.py` runs `pyoptrot1d.solve` (defaulting to
+`--backend progressive`, `--device auto`), independently verifies every coarse
+witness from raw measurements, and streams per-instance JSONL results:
+
+```bash
+# Certify N=100 sparse graphs across 50 seeds (0%..70% outliers, 1% gap, 300 s limit)
+python benchmarks/run_certification.py --nodes 100 --seeds 50 \
+    --levels 0 .1 .2 .3 .4 .5 .6 .7 --require-all
+
+# Quick single-seed diagnostic through 80% outliers
+python benchmarks/run_certification.py --nodes 100 --seeds 1 --levels 0 .2 .4 .6 .7 .8
+```
+
+Summary of progressive certification performance on *N* = 100 sparse graphs
+(64 bins, 2° noise, 5° kernel, 50 paper seeds 1000–1049, ≤300 s, 1% relative
+gap, RTX 4090):
+
+| Scope | Outlier rate | Certified seeds | Typical runtime |
+|---|---:|---:|---:|
+| Full 64-bin grid | 0%–60% | **350 / 350** | ≤ 2.2 s / graph |
+| Full 64-bin grid | 70% | **50 / 50** | median 15.2 s |
+| ICM-retained box | 0%–80% | **450 / 450** | ≤ 10.1 s (0–70% CPU); median 16.2 s (80% GPU) |
+
+At 80% outliers on *N* = 100 sparse graphs, the ICM-retained box certifies on
+all 50 seeds and progressive expansion certifies enlarged Cartesian boxes
+(2,000+ node-label choices) alongside rotated-fusion and multi-label conflict
+exclusions, while full-grid 1% certification remains open (~19%–21% gap at 64
+bins within 300 s).
 
 ---
 
 ## 5. Repository layout
 
 ```
-include/optrot1d/        header-only C++ engine
-  rotation_averaging_1d.h  full pipeline (entry point solve_1d_rotation_averaging)
-  icm_solver_1d.h          multi-start ICM (primal)
-  trws_solver_1d.h         TRW-S (dual bound)
-  bnb_solver_1d.h          branch-and-bound with ICM-guided pruning + node-constrained bound
-  graph_cut_solver.h       max-flow / QPBO for the binary refinement
-  irls_solver_1d.h         L1-ADMM + Geman-McClure IRLS
-src/bindings.cpp         pybind11 module pyoptrot1d._core
-python/pyoptrot1d/       Python API (solve, solve_irls_only) and synthetic generator
-benchmarks/              baselines, sweep runner and plotting
-examples/                Python and C++ quick-start examples
-tests/                   pytest suite
+include/optrot1d/          header-only C++17 engine
+  rotation_averaging_1d.h    full pipeline (entry point solve_1d_rotation_averaging)
+  circular_mrf.h             O(EK) circulant potential storage
+  icm_solver_1d.h            multi-start ICM (primal)
+  trws_solver_1d.h           TRW-S (dual bound)
+  bnb_solver_1d.h            full-domain circular-difference cycle BnB
+  primal_fusion.h            roof-duality QPBO fusion proposals
+  primal_tempering.h         replica exchange and retained Gibbs polishing
+  graph_cut_solver.h         max-flow / QPBO binary refinement
+  irls_solver_1d.h           L1-ADMM + Geman-McClure IRLS
+src/                       pybind11 extension (pyoptrot1d._core)
+  bindings.cpp               Python bindings for solver and coarse polishing
+  reference_triangles.cpp    OpenMP triangle message balancing
+  fusion_escapes.cpp         integer roof-dual bounds for fusion escapes
+python/pyoptrot1d/         Python package
+  __init__.py                public API (solve, certify_progressive, solve_irls_only, Result)
+  synthetic.py               synthetic benchmark generator and error metrics
+  _certification/            progressive moment/Fourier/fusion certification modules
+benchmarks/                evaluation and plotting scripts
+  baselines.py               l1-IRLS, Spectral, CEMP, CircReg, GNC
+  run_synthetic.py           Fig. 2 synthetic sweep runner
+  plot_synthetic.py          Fig. 2 3x3 grid plotter
+  run_certification.py       full-grid certification benchmark runner
+examples/                  Python and C++ quick-start examples
+tests/                     pytest suite (exhaustive certificates and unit checks)
 ```
 
 ---

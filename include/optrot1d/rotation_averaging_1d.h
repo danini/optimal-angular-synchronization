@@ -29,11 +29,10 @@
  * Algorithm (see the paper for details):
  *   1. Discretize [0, 2*pi) into K bins and build a pairwise MRF with a
  *      truncated Gaussian consensus potential. Multi-start ICM gives a strong
- *      primal; TRW-S gives a dual bound. If the gap is below tolerance the
- *      ICM / TRW-S labelling is kept.
- *   2. Otherwise, branch-and-bound with ICM-guided label pruning and the
- *      node-constrained upper bound searches for a better labelling within a
- *      time / node budget.
+ *      primal; the message reparameterization gives a valid dual bound.
+ *   2. Branch-and-bound over all circular differences uses triangle factors,
+ *      conditional dual bounds, and exact propagation of fixed differences.
+ *      The returned certificate concerns the full coarse grid only.
  *   3. Coarse-to-fine binary graph-cut refinement: L levels of binary
  *      subdivision inside the selected bins (exact when supermodular).
  *   4. Classify inliers and refine with circular L1-ADMM + Geman-McClure IRLS
@@ -50,6 +49,14 @@ struct RotAvg1DResult {
     double time_classify_ms = 0;
     double time_irls_ms = 0;
     double energy = 0;
+    double upper_bound = std::numeric_limits<double>::infinity();
+    double absolute_gap = std::numeric_limits<double>::infinity();
+    bool certified_optimal = false;
+    bool certified_within_tolerance = false;
+    double relative_gap = std::numeric_limits<double>::infinity();
+    double relative_gap_tolerance = .01;
+    std::string termination = "not_run";
+    std::vector<int> coarse_labels;
     int num_levels_solved = 0;
     long long bnb_nodes = 0;
 };
@@ -199,6 +206,11 @@ inline void bridge_components(
 
 } // namespace rot1d
 
+inline void refine_coarse_labels(
+    RotAvg1DResult& result, const std::vector<std::pair<int,int>>& pairs,
+    const std::vector<double>& rel_angles, int initial_bits, int num_levels,
+    double inlier_threshold_rad, double classification_threshold_rad,
+    bool do_bridge_components, bool use_irls, bool use_l1, bool verbose, int num_threads);
 
 /**
  * Main entry point: 1D rotation averaging.
@@ -233,10 +245,15 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     long long bnb_max_nodes = 5000000,
     // Threads for the parallel stages (branch-and-bound, graph-cut
     // potentials); <= 0 uses the OpenMP default (OMP_NUM_THREADS, else all cores).
-    int num_threads = 0)
+    int num_threads = 0,
+    double relative_gap_tolerance = .01,
+    bool polish_coarse = false)
 {
     using Clock = std::chrono::high_resolution_clock;
     RotAvg1DResult result;
+    if (!std::isfinite(relative_gap_tolerance) || relative_gap_tolerance < 0 || relative_gap_tolerance >= 1)
+        throw std::invalid_argument("relative_gap_tolerance must be in [0, 1)");
+    result.relative_gap_tolerance = relative_gap_tolerance;
 
     double inlier_threshold_rad = inlier_threshold_deg * M_PI / 180.0;
 
@@ -280,12 +297,9 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     }
 
     // ================================================================
-    // Phase 1: ICM (primal) + TRW-S (tight dual)
-    //
-    // ICM with random restarts finds best integer solution.
-    // TRW-S unnormalized pass computes tight LP dual upper bound.
-    // If the primal-dual gap is below 0.5% or TRW-S reports arc consistency,
-    // branch-and-bound is skipped.
+    // Phase 1: multi-start ICM and message passing. The dual is evaluated
+    // from the reparameterized factors. A verified full-grid bound can stop
+    // search at the requested relative gap (or absolute gap <= 1e-6).
     // ================================================================
     auto t0 = Clock::now();
 
@@ -327,7 +341,7 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     int num_restarts = std::max(20, std::min(200, E));
     auto icm_result = icm_solver.solve(num_restarts, &tree_init);
 
-    // TRW-S for tight dual
+    // Message passing supplies another primal and a valid factor bound
     TRWS1DSolver trws_solver(N, K, pairs, rel_angles,
         search_rad, sigma_rad, 100, 0, fixed_bin, false);
     auto trws_result = trws_solver.solve(3);
@@ -341,14 +355,30 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
             best_assignment[cam] = bin;
     }
 
-    // Dual: use TRW-S if valid, else per-edge bound
+    // Both reparameterization and per-edge bounds cover the full grid
     double per_edge_bound = trws_solver.compute_per_edge_bound();
     double dual = per_edge_bound;
     if (trws_result.dual >= primal - 1e-6 && trws_result.dual < per_edge_bound)
         dual = trws_result.dual;
 
-    double gap = (dual - primal) / std::max(1.0, dual);
-    bool gap_closed = (gap < 0.005) || (trws_result.arc_inconsistent_edges == 0);
+    if (polish_coarse && bnb_time_budget_s > 0 &&
+        !bnb::gap_within_tolerance(primal, dual, relative_gap_tolerance)) {
+        std::vector<int> candidate(N);
+        for (int i = 0; i < N; ++i) candidate[i] = best_assignment.at(i);
+        const auto& model = icm_solver.model();
+        optrot1d::polish_local_shifts(model, candidate, 0, std::min(1., .05*bnb_time_budget_s));
+        const double score = model.energy(candidate);
+        if (score > primal) {
+            primal = score;
+            for (int i = 0; i < N; ++i) best_assignment[i] = candidate[i];
+        }
+    }
+
+    double gap = bnb::relative_optimality_gap(primal, dual);
+    bool gap_closed = bnb::gap_within_tolerance(primal, dual, relative_gap_tolerance);
+
+    result.upper_bound = dual;
+    result.termination = dual - primal <= 1e-6 ? "optimal" : (gap_closed ? "gap_tolerance" : "skipped");
 
     result.time_icm_ms = std::chrono::duration<double, std::milli>(
         Clock::now() - t0).count();
@@ -367,7 +397,7 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     if (!gap_closed && !skip_bnb) {
         auto t_bnb = Clock::now();
         bnb::BnBSolver bnb_solver(N, K, pairs, rel_angles,
-            search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads);
+            search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads, relative_gap_tolerance);
         // Budget: bnb_time_budget_s wall-clock time, bnb_max_nodes nodes.
         // Warm-start BnB with the Phase-1 incumbent (best of ICM and TRW-S).
         auto bnb_result = bnb_solver.solve(num_restarts, bnb_max_nodes,
@@ -384,6 +414,9 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
         result.time_bnb_ms = bnb_ms;
         result.energy = primal;
         result.bnb_nodes = bnb_result.nodes_explored;
+        result.upper_bound = std::min(result.upper_bound, bnb_result.upper_bound);
+        result.termination = bnb_result.termination;
+        gap_closed = bnb_result.certified_within_tolerance;
 
         if (verbose) {
             std::cout << "  BnB: energy=" << primal
@@ -392,10 +425,38 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
         }
     }
 
+    result.upper_bound = std::max(primal, result.upper_bound);
+    result.absolute_gap = result.upper_bound - primal;
+    result.certified_optimal = result.absolute_gap <= 1e-6;
+    result.relative_gap = bnb::relative_optimality_gap(primal, result.upper_bound);
+    result.certified_within_tolerance = bnb::gap_within_tolerance(primal, result.upper_bound,
+                                                               relative_gap_tolerance);
+    if (result.certified_within_tolerance)
+        result.termination = result.certified_optimal ? "optimal" : "gap_tolerance";
+    result.coarse_labels.resize(N);
+    for (int i = 0; i < N; ++i) result.coarse_labels[i] = best_assignment.at(i);
+    refine_coarse_labels(result, pairs, rel_angles, initial_bits, num_levels, inlier_threshold_rad,
+                         classification_threshold_rad, do_bridge_components, use_irls, use_l1, verbose, num_threads);
+    return result;
+}
+
+inline void refine_coarse_labels(
+    RotAvg1DResult& result, const std::vector<std::pair<int,int>>& pairs,
+    const std::vector<double>& rel_angles, int initial_bits, int num_levels,
+    double inlier_threshold_rad, double classification_threshold_rad,
+    bool do_bridge_components, bool use_irls, bool use_l1, bool verbose, int num_threads)
+{
+    using Clock = std::chrono::high_resolution_clock;
+    Clock::time_point t0;
+    const int N = static_cast<int>(result.coarse_labels.size());
+    const int E = static_cast<int>(pairs.size());
+    const double bin_width = 2.0 * M_PI / (1 << initial_bits);
+    // The certificate concerns these coarse labels. Subsequent graph cuts and
+    // IRLS produce different, continuous angles and do not inherit this proof.
     // Set up intervals for binary refinement
     std::vector<double> lo(N), hi(N);
     for (int i = 0; i < N; i++) {
-        int bin = best_assignment[i];
+        int bin = result.coarse_labels[i];
         lo[i] = bin * bin_width;
         hi[i] = rot1d::angle_mod((bin + 1) * bin_width);
     }
@@ -495,7 +556,7 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     // ================================================================
     if (do_bridge_components) {
         int old = n_inliers;
-        rot1d::bridge_components(camera_number, pairs, rel_angles,
+        rot1d::bridge_components(N, pairs, rel_angles,
                                   result.inlier_mask, result.edge_errors);
         n_inliers = 0;
         for (bool b : result.inlier_mask) if (b) n_inliers++;
@@ -512,13 +573,13 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
             inlier_pairs.push_back(pairs[k]);
             inlier_rel.push_back(rel_angles[k]);
         }
-        auto init = irls1d::bfs_init(camera_number, inlier_pairs, inlier_rel, 0, angles[0]);
+        auto init = irls1d::bfs_init(N, inlier_pairs, inlier_rel, 0, angles[0]);
         irls1d::IRLS1DOptions opts;
         opts.verbose = false;
         opts.sigma_rad = inlier_threshold_rad;
         opts.max_l1_iterations = use_l1 ? 5 : 0;
         auto irls_result = irls1d::solve_irls_1d(
-            camera_number, inlier_pairs, inlier_rel, init, 0, opts);
+            N, inlier_pairs, inlier_rel, init, 0, opts);
         for (auto& [cam, angle] : irls_result.angles)
             result.angles[cam] = angle;
         for (int k = 0; k < E; k++) {
@@ -541,7 +602,6 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
                        result.time_irls_ms;
         std::cout << "  Total: " << total << " ms" << std::endl;
     }
-    return result;
 }
 
 

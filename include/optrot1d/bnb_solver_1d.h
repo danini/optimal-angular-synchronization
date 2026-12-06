@@ -2,516 +2,573 @@
 // Copyright (c) 2026 Daniel Barath
 #pragma once
 
-#include <chrono>
-
 #include "icm_solver_1d.h"
-#include <vector>
-#include <unordered_map>
-#include <algorithm>
-#include <cmath>
-#include <iostream>
-#include <numeric>
-#include <atomic>
-#include <iomanip>
+#include "primal_fusion.h"
+#include "primal_tempering.h"
+#include <array>
+#include <chrono>
+#include <cstdint>
 #include <limits>
+#include <numeric>
+#include <string>
+#include <unordered_map>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-/**
- * Branch-and-bound solver for globally optimal 1D rotation averaging MRF.
- *
- * Key optimizations:
- * 1. ICM-GUIDED LABEL PRUNING: branching factor K (~64) → ~3-5.
- * 2. NODE-CONSTRAINED BOUND: orders of magnitude tighter than per-edge.
- * 3. PARALLEL FRONTIER: the top of the tree is expanded breadth-first until
- *    there are several open subproblems per thread; the subtrees are then
- *    searched in parallel, sharing the incumbent for pruning.
- *
- * The search covers the labelings with l_i in F_i, the ICM-pruned feasible
- * sets; labels pruned from F_i are not searched. If the time or node budget
- * runs out, the best labeling found so far is returned.
- */
-
 namespace bnb {
+
+inline double relative_optimality_gap(double lower, double upper) {
+    if (!std::isfinite(lower) || !std::isfinite(upper))
+        return std::numeric_limits<double>::infinity();
+    return upper > 0 ? std::max(0.0, upper - lower) / upper : 0.0;
+}
+
+inline bool gap_within_tolerance(double lower, double upper, double relative_tolerance) {
+    return std::isfinite(lower) && std::isfinite(upper) &&
+        (upper - lower <= 1e-6 || lower >= (1.0 - relative_tolerance) * upper);
+}
 
 struct BnBResult {
     std::unordered_map<int, int> assignment;
-    double energy;
-    long long nodes_explored;
+    double energy = 0;
+    double upper_bound = std::numeric_limits<double>::infinity();
+    double absolute_gap = std::numeric_limits<double>::infinity();
+    bool certified_optimal = false;
+    bool certified_within_tolerance = false;
+    std::string termination = "not_started";
+    long long nodes_explored = 0;
 };
 
+// Exact search over circular differences. Every original labeling is feasible
+// for this relaxation, including labels far from the ICM incumbent. Triangle
+// factors enforce d_ij + d_jk = d_ik (mod K). Their messages reparameterize, but
+// never change, the objective. The sum of the factor maxima is an upper bound.
+// Domains are removed only using this bound or exact cycle consistency.
 class BnBSolver {
+    using Clock = std::chrono::steady_clock;
+    static constexpr double closed_ = -std::numeric_limits<double>::infinity();
+    static constexpr double tolerance_ = 1e-6;
+    struct Edge { int i, j; std::vector<double> weight; };
+    struct Triangle { std::array<int, 3> edge; };
+    struct State {
+        std::vector<std::vector<int>> domain;
+        std::vector<unsigned char> active;
+        std::vector<double> unary, message, conditional_bound;
+    };
+    // Potentials are value(node) - value(parent), modulo K.
+    struct UnionFind {
+        int k;
+        std::vector<int> parent, size, delta;
+        explicit UnionFind(int n, int bins) : k(bins), parent(n), size(n, 1), delta(n, 0) {
+            std::iota(parent.begin(), parent.end(), 0);
+        }
+        int mod(int a) const { a %= k; return a < 0 ? a + k : a; }
+        int find(int a) {
+            if (parent[a] == a) return a;
+            int p = parent[a];
+            parent[a] = find(p);
+            delta[a] = mod(delta[a] + delta[p]);
+            return parent[a];
+        }
+        bool join(int a, int b, int d) {
+            int ra = find(a), rb = find(b);
+            if (ra == rb) return mod(delta[b] - delta[a]) == d;
+            int offset = mod(d + delta[a] - delta[b]);
+            if (size[ra] < size[rb]) {
+                parent[ra] = rb; delta[ra] = mod(-offset); size[rb] += size[ra];
+            } else {
+                parent[rb] = ra; delta[rb] = offset; size[ra] += size[rb];
+            }
+            return true;
+        }
+    };
+
 public:
-    BnBSolver(
-        int N, int K,
-        const std::vector<std::pair<int,int>>& pairs,
-        const std::vector<double>& rel_angles,
-        double search_rad, double sigma_rad,
-        int fixed_camera = 0, int fixed_bin = 0,
-        bool verbose = true,
-        int num_threads = 0)  // <= 0: OpenMP default (OMP_NUM_THREADS, else all cores)
-        : N_(N), K_(K), fixed_cam_(fixed_camera), fixed_bin_(fixed_bin),
-          verbose_(verbose), num_threads_(num_threads), pairs_(pairs)
-    {
-        precompute(rel_angles, search_rad, sigma_rad);
-        compute_feasible_labels();
+    BnBSolver(int n, int k, const std::vector<std::pair<int, int>>& pairs,
+              const std::vector<double>& rel_angles, double search_rad,
+              double sigma_rad, int fixed_camera = 0, int fixed_bin = 0,
+              bool verbose = true, int num_threads = 0, double relative_gap_tolerance = .01)
+        : model_(n, k, pairs, rel_angles, search_rad, sigma_rad), n_(n), k_(k),
+          fixed_cam_(fixed_camera), fixed_bin_(fixed_bin), verbose_(verbose),
+          relative_gap_tolerance_(relative_gap_tolerance) {
+        if (fixed_cam_ < 0 || fixed_cam_ >= n_ || fixed_bin_ < 0 || fixed_bin_ >= k_)
+            throw std::invalid_argument("invalid gauge");
+        if (!std::isfinite(relative_gap_tolerance_) || relative_gap_tolerance_ < 0 ||
+            relative_gap_tolerance_ >= 1)
+            throw std::invalid_argument("relative_gap_tolerance must be in [0, 1)");
+        threads_ = 1;
+#ifdef _OPENMP
+        threads_ = num_threads > 0 ? num_threads : omp_get_max_threads();
+#endif
+        build_graph();
     }
 
-    BnBResult solve(int max_restarts_icm = 100, long long max_nodes = 50000000,
-                     double max_time_sec = 10.0,
-                     double init_energy = -1e300,
-                     const std::unordered_map<int, int>* init_assignment = nullptr) {
-        BnBResult result;
-        result.nodes_explored = 0;
-
+    BnBResult solve(int max_restarts_icm = 100, long long max_nodes = 5000000,
+                    double max_time_sec = 10.0, double init_energy = -1e300,
+                    const std::unordered_map<int, int>* init_assignment = nullptr) {
+        (void)init_energy; // Recompute the incumbent; a supplied score is not a proof.
+        if (!std::isfinite(max_time_sec) || max_time_sec < 0 || max_nodes < 0)
+            throw std::invalid_argument("search budgets must be finite and nonnegative");
+        start_ = Clock::now(); max_time_ = max_time_sec; max_nodes_ = max_nodes;
+        nodes_ = 0; time_limit_ = false; node_limit_ = false; closed_bound_ = closed_;
+        best_labels_.assign(n_, 0);
         if (init_assignment) {
-            // The caller's incumbent (in the pipeline: the best of multi-start
-            // ICM and TRW-S) seeds the primal and the feasible sets; running
-            // multi-start ICM again here would only repeat that work.
-            best_primal_.store(init_energy);
-            best_assignment_ = *init_assignment;
-        } else {
-            ICM1DSolver icm(N_, K_, pairs_, rel_angles_, search_rad_, sigma_rad_,
-                            100, fixed_cam_, fixed_bin_, false);
-            auto icm_result = icm.solve(max_restarts_icm);
-            best_primal_.store(icm_result.energy);
-            best_assignment_ = icm_result.assignment;
-        }
-        nodes_explored_.store(0);
-        max_nodes_ = max_nodes;
-        start_time_ = std::chrono::high_resolution_clock::now();
-        max_time_sec_ = max_time_sec;
-
-        // Compute feasible labels using ICM solution
-        compute_feasible_from_icm();
-
-        // Compute initial upper bound
-        double init_ub = 0;
-        for (int e = 0; e < (int)pairs_.size(); e++)
-            init_ub += max_edge_[e];
-
-        // Compute tighter node-constrained bound at root
-        std::vector<int> assignment(N_, -1);
-        assignment[fixed_cam_] = fixed_bin_;
-        double node_ub = compute_node_bound(assignment);
-        double tight_gap = (node_ub - best_primal_.load()) / std::max(1.0, node_ub);
-
-        if (verbose_) {
-            int total_feasible = 0;
-            int min_f = K_, max_f = 0;
-            for (int i = 0; i < N_; i++) {
-                total_feasible += feasible_[i].size();
-                min_f = std::min(min_f, (int)feasible_[i].size());
-                max_f = std::max(max_f, (int)feasible_[i].size());
+            for (int i = 0; i < n_; ++i) {
+                auto it = init_assignment->find(i);
+                if (it == init_assignment->end() || it->second < 0 || it->second >= k_)
+                    throw std::invalid_argument("invalid initial assignment");
+                best_labels_[i] = it->second;
             }
-            std::cout << "  BnB init: primal=" << best_primal_.load()
-                      << " node_ub=" << node_ub
-                      << " gap=" << tight_gap
-                      << " feasible: avg=" << (double)total_feasible / N_
-                      << " min=" << min_f << " max=" << max_f
-                      << std::endl;
+        } else {
+            // Standalone callers get the same full-domain primal search.
+            std::mt19937 rng(42);
+            double best = closed_;
+            for (int restart = 0; restart < std::max(1, max_restarts_icm); ++restart) {
+                std::vector<int> lab(n_);
+                for (int& a : lab) a = rng() % k_;
+                lab[fixed_cam_] = fixed_bin_;
+                polish(lab);
+                double score = model_.energy(lab);
+                if (score > best) { best = score; best_labels_ = std::move(lab); }
+            }
         }
-
-        // Root bound already within 0.5% of the incumbent: skip the search.
-        if (tight_gap < 0.005) {
-            result.assignment = best_assignment_;
-            result.energy = best_primal_.load();
-            result.nodes_explored = 0;
-            if (verbose_)
-                std::cout << "  BnB: root bound within 0.5% of the incumbent, no search" << std::endl;
-            return result;
+        normalize(best_labels_);
+        if (max_time_ > 0) optrot1d::improve_by_shifts(model_, best_labels_, fixed_cam_);
+        best_ = model_.energy(best_labels_);
+        State root;
+        root.domain.resize(edges_.size());
+        root.active.assign(edges_.size() * k_, 1);
+        root.unary.resize(edges_.size() * k_);
+        root.message.assign(triangles_.size() * 3 * k_, 0.0);
+        long double root_sum = 0;
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            root.domain[e].resize(k_);
+            std::iota(root.domain[e].begin(), root.domain[e].end(), 0);
+            std::copy(edges_[e].weight.begin(), edges_[e].weight.end(), root.unary.begin() + e * k_);
+            root_sum += *std::max_element(edges_[e].weight.begin(), edges_[e].weight.end());
         }
-
-        // Split the top of the tree into subproblems and search them in parallel.
-        // open_ub is the largest bound among the nodes left open when the
-        // budget ran out, or -inf if the search finished.
-        double open_ub = parallel_branch(assignment, node_ub);
-
-        result.assignment = best_assignment_;
-        result.energy = best_primal_.load();
-        result.nodes_explored = nodes_explored_.load();
-
-        if (verbose_) {
-            // Diagnostics only. Every labeling in prod F_i scores at most
-            // max(incumbent, open_ub), and the root bound holds as well.
-            bool search_complete = open_ub == -std::numeric_limits<double>::infinity();
-            double ub = std::min(node_ub, std::max(result.energy, open_ub));
-            double gap = std::max(0.0, (ub - result.energy) / std::max(1.0, ub));
-            std::cout << "  BnB done: energy=" << result.energy
-                      << " nodes=" << result.nodes_explored
-                      << " gap=" << std::fixed << std::setprecision(4) << gap
-                      << (search_complete ? " (search finished)" : " (budget exhausted)")
-                      << std::endl;
-        }
-
+        double root_bound = static_cast<double>(root_sum) + rounding_guard(static_cast<double>(root_sum));
+        double open = search(root, root_bound, 0);
+        BnBResult result;
+        result.energy = best_;
+        // Include the bounds of tolerance-pruned subtrees, even if a later
+        // incumbent improvement puts every remaining open node below them.
+        result.upper_bound = std::max(best_, std::min(root_bound, std::max(open, closed_bound_)));
+        result.absolute_gap = std::max(0.0, result.upper_bound - best_);
+        result.certified_optimal = result.absolute_gap <= tolerance_;
+        result.certified_within_tolerance = gap_within_tolerance(best_, result.upper_bound,
+                                                               relative_gap_tolerance_);
+        result.termination = result.certified_optimal ? "optimal" :
+            (result.certified_within_tolerance ? "gap_tolerance" :
+             (time_limit_ ? "time_limit" : (node_limit_ ? "node_limit" : "gap_remaining")));
+        result.nodes_explored = nodes_;
+        for (int i = 0; i < n_; ++i) result.assignment[i] = best_labels_[i];
+        if (verbose_)
+            std::cout << "  Cycle BnB: primal=" << best_ << " upper=" << result.upper_bound
+                      << " gap=" << result.absolute_gap << " nodes=" << nodes_
+                      << " triangles=" << triangles_.size() << " (" << result.termination << ")\n";
         return result;
     }
 
 private:
-    int N_, K_;
-    int fixed_cam_, fixed_bin_;
-    bool verbose_;
-    int num_threads_;
-    const std::vector<std::pair<int,int>>& pairs_;
-    std::vector<double> rel_angles_;
-    double search_rad_, sigma_rad_;
+    optrot1d::CircularMRF model_;
+    int n_, k_, fixed_cam_, fixed_bin_, threads_;
+    bool verbose_, time_limit_ = false, node_limit_ = false;
+    double relative_gap_tolerance_;
+    std::vector<Edge> edges_;
+    std::vector<Triangle> triangles_;
+    std::vector<std::vector<int>> colors_;
+    std::vector<int> best_labels_;
+    double best_ = closed_, closed_bound_ = closed_, max_time_ = 0;
+    long long nodes_ = 0, max_nodes_ = 0;
+    Clock::time_point start_;
 
-    std::vector<std::vector<double>> compat_;
-    std::vector<std::vector<double>> max_i_;
-    std::vector<std::vector<double>> max_j_;
-    std::vector<double> max_edge_;
-    std::vector<std::vector<std::pair<int, bool>>> adj_;
-    std::vector<std::vector<int>> feasible_;
-
-    // Shared across threads (atomic for primal, mutex for assignment)
-    std::atomic<double> best_primal_;
-    std::unordered_map<int, int> best_assignment_;
-    std::atomic<long long> nodes_explored_;
-    long long max_nodes_;
-    std::chrono::high_resolution_clock::time_point start_time_;
-    double max_time_sec_ = 10.0;
-
-    #ifdef _OPENMP
-    omp_lock_t assignment_lock_;
-    #endif
-
-    void precompute(const std::vector<double>& rel_angles,
-                    double search_rad, double sigma_rad) {
-        rel_angles_ = rel_angles;
-        search_rad_ = search_rad;
-        sigma_rad_ = sigma_rad;
-
-        int E = pairs_.size();
-        double bin_width = 2.0 * M_PI / K_;
-        double sigma2_inv = 1.0 / (2.0 * sigma_rad * sigma_rad);
-
-        compat_.resize(E);
-        max_i_.resize(E);
-        max_j_.resize(E);
-        max_edge_.resize(E);
-
-        for (int e = 0; e < E; e++) {
-            compat_[e].assign(K_ * K_, 0.0);
-            max_i_[e].assign(K_, 0.0);
-            max_j_[e].assign(K_, 0.0);
-
-            for (int bi = 0; bi < K_; bi++) {
-                double ci = bin_width * (bi + 0.5);
-                for (int bj = 0; bj < K_; bj++) {
-                    double cj = bin_width * (bj + 0.5);
-                    double pred = std::fmod(cj - ci + 4 * M_PI, 2 * M_PI);
-                    double d = pred - rel_angles[e];
-                    d = std::fmod(std::abs(d) + M_PI, 2.0 * M_PI) - M_PI;
-                    d = std::abs(d);
-                    double w = 0;
-                    if (d < search_rad)
-                        w = std::exp(-d * d * sigma2_inv);
-                    compat_[e][bi * K_ + bj] = w;
-                    max_i_[e][bi] = std::max(max_i_[e][bi], w);
-                    max_j_[e][bj] = std::max(max_j_[e][bj], w);
-                }
-            }
-            max_edge_[e] = *std::max_element(compat_[e].begin(), compat_[e].end());
-        }
-
-        adj_.resize(N_);
-        for (int e = 0; e < E; e++) {
-            adj_[pairs_[e].first].push_back({e, true});
-            adj_[pairs_[e].second].push_back({e, false});
-        }
-
-        #ifdef _OPENMP
-        omp_init_lock(&assignment_lock_);
-        #endif
+    int mod(int a) const { a %= k_; return a < 0 ? a + k_ : a; }
+    double elapsed() const { return std::chrono::duration<double>(Clock::now() - start_).count(); }
+    bool expired() {
+        if (elapsed() >= max_time_) time_limit_ = true;
+        return time_limit_;
     }
-
-    void compute_feasible_labels() {
-        feasible_.resize(N_);
+    static double rounding_guard(double magnitude) {
+        return 128 * std::numeric_limits<double>::epsilon() * (1 + magnitude);
     }
-
-    void compute_feasible_from_icm() {
-        for (int i = 0; i < N_; i++) {
-            feasible_[i].clear();
-            int icm_label = best_assignment_.count(i) ? best_assignment_.at(i) : 0;
-
-            std::vector<double> reward_per_label(K_, 0.0);
-            for (auto& [e, is_first] : adj_[i]) {
-                int other = is_first ? pairs_[e].second : pairs_[e].first;
-                int other_label = best_assignment_.count(other) ? best_assignment_.at(other) : 0;
-                for (int k = 0; k < K_; k++) {
-                    double w = is_first ? compat_[e][k * K_ + other_label]
-                                       : compat_[e][other_label * K_ + k];
-                    reward_per_label[k] += w;
+    double close(double upper) {
+        closed_bound_ = std::max(closed_bound_, upper);
+        return closed_;
+    }
+    bool sufficient(double upper) const {
+        return upper == closed_ || gap_within_tolerance(best_, upper, relative_gap_tolerance_);
+    }
+    void normalize(std::vector<int>& lab) const {
+        int shift = fixed_bin_ - lab[fixed_cam_];
+        for (int& a : lab) a = mod(a + shift);
+    }
+    void polish(std::vector<int>& lab) const {
+        std::vector<double> scores(k_);
+        for (int iter = 0; iter < 100; ++iter) {
+            bool changed = false;
+            for (int ii = 0; ii < n_; ++ii) {
+                int i = iter % 2 ? n_ - ii - 1 : ii;
+                if (i == fixed_cam_) continue;
+                model_.conditional_scores(i, lab, scores);
+                int a = static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+                if (scores[a] > scores[lab[i]] + 1e-12) { lab[i] = a; changed = true; }
+            }
+            if (!changed) break;
+        }
+    }
+    void consider(std::vector<int> lab, bool local_search = true) {
+        normalize(lab);
+        if (local_search) {
+            polish(lab);
+            if (optrot1d::improve_by_shifts(model_, lab, fixed_cam_)) polish(lab);
+        }
+        double score = model_.energy(lab);
+        if (score > best_) { best_ = score; best_labels_ = std::move(lab); }
+    }
+    void build_graph() {
+        auto key = [](int i, int j) { return (std::uint64_t(i) << 32) | std::uint32_t(j); };
+        std::unordered_map<std::uint64_t, int> index;
+        std::vector<std::vector<int>> neighbors(n_);
+        for (int e = 0; e < static_cast<int>(model_.edges.size()); ++e) {
+            auto [i, j] = model_.edges[e];
+            bool reverse = i > j;
+            if (reverse) std::swap(i, j);
+            auto inserted = index.emplace(key(i, j), static_cast<int>(edges_.size()));
+            int dst = inserted.first->second;
+            if (inserted.second) {
+                edges_.push_back({i, j, std::vector<double>(k_, 0.0)});
+                neighbors[i].push_back(j);
+            }
+            for (int d = 0; d < k_; ++d)
+                edges_[dst].weight[d] += model_.weights[e][reverse ? mod(-d) : d];
+        }
+        for (int i = 0; i < n_; ++i) {
+            auto& nb = neighbors[i];
+            std::sort(nb.begin(), nb.end());
+            for (int a = 0; a < static_cast<int>(nb.size()); ++a)
+                for (int b = a + 1; b < static_cast<int>(nb.size()); ++b) {
+                    int j = nb[a], h = nb[b];
+                    auto it = index.find(key(j, h));
+                    if (it != index.end()) triangles_.push_back({{
+                        index.at(key(i, j)), it->second, index.at(key(i, h))}});
                 }
-            }
-
-            double max_reward = *std::max_element(reward_per_label.begin(), reward_per_label.end());
-            double threshold = max_reward * 0.3;
-
-            for (int k = 0; k < K_; k++) {
-                if (reward_per_label[k] >= threshold)
-                    feasible_[i].push_back(k);
-            }
-
-            if (std::find(feasible_[i].begin(), feasible_[i].end(), icm_label) == feasible_[i].end())
-                feasible_[i].push_back(icm_label);
-
-            if (feasible_[i].size() < 3) {
-                for (int d = -2; d <= 2; d++) {
-                    int k = (icm_label + d + K_) % K_;
-                    if (std::find(feasible_[i].begin(), feasible_[i].end(), k) == feasible_[i].end())
-                        feasible_[i].push_back(k);
-                }
-            }
+        }
+        // A color contains factors with disjoint edge variables. Their dual
+        // updates commute, so parallel evaluation has no asynchronous races.
+        std::vector<std::vector<int>> used(edges_.size());
+        for (int t = 0; t < static_cast<int>(triangles_.size()); ++t) {
+            std::vector<bool> taken(colors_.size(), false);
+            for (int e : triangles_[t].edge) for (int c : used[e]) taken[c] = true;
+            int c = 0;
+            while (c < static_cast<int>(taken.size()) && taken[c]) ++c;
+            if (c == static_cast<int>(colors_.size())) colors_.emplace_back();
+            colors_[c].push_back(t);
+            for (int e : triangles_[t].edge) used[e].push_back(c);
         }
     }
 
-    // Symmetric "halved free-free" upper bound.
-    //
-    //   bar_E = sum_{both fixed} w(l_i,l_j)
-    //         + sum_{i free} max_{k in F_i} [
-    //               sum_{j fixed neighbor} w(k, l_j)
-    //             + (1/2) sum_{j free neighbor} max_{l in F_j} w(k, l)
-    //           ].
-    //
-    // For any assignment l with l_i in F_i:  E(l) <= bar_E.
-    // Proof: each free-free edge contributes max_l w(l_i, l) + max_l w(l, l_j) >= 2 w(l_i, l_j)
-    // before halving, so halving once at each endpoint counts the true edge weight at
-    // most once.  No translation-invariance assumption is needed; the bound is valid for
-    // any pruned F_i.
-    double compute_node_bound(const std::vector<int>& assignment) const {
-        double bound = 0;
-
-        for (int e = 0; e < (int)pairs_.size(); e++) {
-            int i = pairs_[e].first, j = pairs_[e].second;
-            if (assignment[i] >= 0 && assignment[j] >= 0) {
-                bound += compat_[e][assignment[i] * K_ + assignment[j]];
+    // Max-marginals of a triangle in O(min(|D_a||D_b|, |D_a||D_c|,
+    // |D_b||D_c|)), not K^3. Values obey x+y=z mod K exactly.
+    double marginals(const State& s, const Triangle& t, const double* a,
+                     const double* b, const double* c, double* ma, double* mb, double* mc) const {
+        std::fill(ma, ma + k_, closed_); std::fill(mb, mb + k_, closed_); std::fill(mc, mc + k_, closed_);
+        int ea = t.edge[0], eb = t.edge[1], ec = t.edge[2];
+        const auto& da = s.domain[ea]; const auto& db = s.domain[eb]; const auto& dc = s.domain[ec];
+        const auto* aa = s.active.data() + ea * k_;
+        const auto* ab = s.active.data() + eb * k_;
+        const auto* ac = s.active.data() + ec * k_;
+        if (da.size() == static_cast<std::size_t>(k_) &&
+            db.size() == static_cast<std::size_t>(k_) &&
+            dc.size() == static_cast<std::size_t>(k_)) {
+            // Before pruning, every combination is allowed. Splitting at the
+            // circular wrap removes indexing branches and permits vectorized
+            // updates of all three exact max-marginals.
+            for (int x = 0; x < k_; ++x) {
+                const double ax = a[x];
+                double best_x = closed_;
+                const int split = k_ - x;
+#ifdef _OPENMP
+#pragma omp simd reduction(max:best_x)
+#endif
+                for (int y = 0; y < split; ++y) {
+                    const int z = x + y;
+                    const double value = ax + b[y] + c[z];
+                    best_x = std::max(best_x, value);
+                    mb[y] = std::max(mb[y], value);
+                    mc[z] = std::max(mc[z], value);
+                }
+#ifdef _OPENMP
+#pragma omp simd reduction(max:best_x)
+#endif
+                for (int y = split; y < k_; ++y) {
+                    const int z = x + y - k_;
+                    const double value = ax + b[y] + c[z];
+                    best_x = std::max(best_x, value);
+                    mb[y] = std::max(mb[y], value);
+                    mc[z] = std::max(mc[z], value);
+                }
+                ma[x] = best_x;
+            }
+            return *std::max_element(ma, ma + k_);
+        }
+        auto visit = [&](int x, int y, int z) {
+            double v = a[x] + b[y] + c[z];
+            ma[x] = std::max(ma[x], v); mb[y] = std::max(mb[y], v); mc[z] = std::max(mc[z], v);
+        };
+        if (dc.size() >= std::max(da.size(), db.size())) {
+            for (int x : da) for (int y : db) { int z = x + y; if (z >= k_) z -= k_; if (ac[z]) visit(x, y, z); }
+        } else if (db.size() >= da.size()) {
+            for (int x : da) for (int z : dc) { int y = z - x; if (y < 0) y += k_; if (ab[y]) visit(x, y, z); }
+        } else {
+            for (int y : db) for (int z : dc) { int x = z - y; if (x < 0) x += k_; if (aa[x]) visit(x, y, z); }
+        }
+        return *std::max_element(ma, ma + k_);
+    }
+    bool update_triangle(State& s, int ti, std::vector<double>& scratch) const {
+        const auto& t = triangles_[ti];
+        double* a = scratch.data(); double* b = a + k_; double* c = b + k_;
+        double* ma = c + k_; double* mb = ma + k_; double* mc = mb + k_;
+        double* message = s.message.data() + std::size_t(ti) * 3 * k_;
+        std::array<double*, 3> input{a, b, c}, marginal{ma, mb, mc};
+        for (int p = 0; p < 3; ++p)
+            for (int d : s.domain[t.edge[p]]) input[p][d] = s.unary[t.edge[p] * k_ + d] - message[p * k_ + d];
+        if (marginals(s, t, a, b, c, ma, mb, mc) == closed_) return false;
+        for (int p = 0; p < 3; ++p) {
+            int e = t.edge[p];
+            auto& domain = s.domain[e];
+            domain.erase(std::remove_if(domain.begin(), domain.end(), [&](int d) {
+                if (marginal[p][d] == closed_) { s.active[e * k_ + d] = 0; return true; }
+                double u = marginal[p][d] / 3.0;
+                s.unary[e * k_ + d] = u;
+                message[p * k_ + d] = u - input[p][d];
+                return false;
+            }), domain.end());
+        }
+        return true;
+    }
+    bool sweep(State& s, bool reverse) {
+        bool feasible = true;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads_) reduction(&&:feasible)
+#endif
+        {
+            std::vector<double> scratch(6 * k_);
+            for (int cc = 0; cc < static_cast<int>(colors_.size()); ++cc) {
+                const auto& color = colors_[reverse ? colors_.size() - cc - 1 : cc];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int j = 0; j < static_cast<int>(color.size()); ++j)
+                    if (!update_triangle(s, color[j], scratch)) feasible = false;
             }
         }
+        return feasible;
+    }
+    bool propagate(State& s, std::vector<int>* labeling = nullptr) const {
+        UnionFind uf(n_, k_);
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            const auto& d = s.domain[e];
+            if (d.empty()) return false;
+            if (d.size() == 1 && !uf.join(edges_[e].i, edges_[e].j, d[0])) return false;
+        }
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            const auto& edge = edges_[e];
+            if (uf.find(edge.i) != uf.find(edge.j)) continue;
+            int d = mod(uf.delta[edge.j] - uf.delta[edge.i]);
+            if (!s.active[e * k_ + d]) return false;
+            if (s.domain[e].size() > 1) restrict(s, e, d);
+        }
+        if (labeling) {
+            labeling->resize(n_);
+            for (int i = 0; i < n_; ++i) { uf.find(i); (*labeling)[i] = uf.delta[i]; }
+        }
+        return true;
+    }
+    static void restrict(State& s, int edge, int d) {
+        int k = static_cast<int>(s.active.size() / s.domain.size());
+        for (int old : s.domain[edge]) s.active[edge * k + old] = 0;
+        s.domain[edge] = {d}; s.active[edge * k + d] = 1;
+    }
 
-        for (int node = 0; node < N_; node++) {
-            if (assignment[node] >= 0) continue;
-            double best_node_contrib = -1e18;
-            for (int k : feasible_[node]) {
-                double contrib = 0;
-                for (auto& [e, is_first] : adj_[node]) {
-                    int other = is_first ? pairs_[e].second : pairs_[e].first;
-                    int other_label = assignment[other];
-                    if (other_label >= 0) {
-                        contrib += is_first ? compat_[e][k * K_ + other_label]
-                                           : compat_[e][other_label * K_ + k];
-                    } else {
-                        double max_w = 0;
-                        for (int l : feasible_[other]) {
-                            double w = is_first ? compat_[e][k * K_ + l]
-                                               : compat_[e][l * K_ + k];
-                            max_w = std::max(max_w, w);
-                        }
-                        contrib += 0.5 * max_w;
+    // Independently reconstruct the unary terms from the original weights and
+    // messages, avoiding accumulated update drift in the reported certificate.
+    double bound(State& s, bool prune) {
+        long double magnitude = 0;
+        std::vector<long double> accumulated(s.unary.size());
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e)
+            for (int d : s.domain[e]) accumulated[e * k_ + d] = edges_[e].weight[d];
+        for (int t = 0; t < static_cast<int>(triangles_.size()); ++t)
+            for (int p = 0; p < 3; ++p) {
+                int e = triangles_[t].edge[p];
+                for (int d : s.domain[e]) {
+                    double msg = s.message[(std::size_t(t) * 3 + p) * k_ + d];
+                    accumulated[e * k_ + d] += msg; magnitude += std::abs(msg);
+                }
+            }
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e)
+            for (int d : s.domain[e]) s.unary[e * k_ + d] = static_cast<double>(accumulated[e * k_ + d]);
+        std::vector<double> reduced(s.unary.size()), factor_max(triangles_.size());
+        long double sum = 0;
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            if (s.domain[e].empty()) return closed_;
+            double mx = closed_;
+            for (int d : s.domain[e]) mx = std::max(mx, s.unary[e * k_ + d]);
+            sum += mx; magnitude += std::abs(mx);
+            for (int d : s.domain[e]) reduced[e * k_ + d] = s.unary[e * k_ + d] - mx;
+        }
+        bool feasible = true;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(threads_) reduction(&&:feasible)
+#endif
+        {
+            std::vector<double> scratch(6 * k_);
+            double* a = scratch.data(); double* b = a + k_; double* c = b + k_;
+            double* ma = c + k_; double* mb = ma + k_; double* mc = mb + k_;
+            std::array<double*, 3> input{a, b, c}, marginal{ma, mb, mc};
+            for (const auto& color : colors_) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int j = 0; j < static_cast<int>(color.size()); ++j) {
+                    int t = color[j];
+                    for (int p = 0; p < 3; ++p)
+                        for (int d : s.domain[triangles_[t].edge[p]])
+                            input[p][d] = -s.message[(std::size_t(t) * 3 + p) * k_ + d];
+                    double mx = marginals(s, triangles_[t], a, b, c, ma, mb, mc);
+                    factor_max[t] = mx;
+                    if (mx == closed_) { feasible = false; continue; }
+                    if (prune) for (int p = 0; p < 3; ++p) {
+                        int e = triangles_[t].edge[p];
+                        for (int d : s.domain[e]) reduced[e * k_ + d] += marginal[p][d] - mx;
                     }
                 }
-                best_node_contrib = std::max(best_node_contrib, contrib);
-            }
-            bound += best_node_contrib;
-        }
-
-        return bound;
-    }
-
-    int choose_branch_node(const std::vector<int>& assignment) const {
-        int best = -1;
-        int best_free_edges = -1;
-        for (int i = 0; i < N_; i++) {
-            if (assignment[i] >= 0) continue;
-            int free_edges = 0;
-            for (auto& [e, is_first] : adj_[i]) {
-                int other = is_first ? pairs_[e].second : pairs_[e].first;
-                if (assignment[other] < 0) free_edges++;
-            }
-            if (free_edges > best_free_edges) {
-                best_free_edges = free_edges;
-                best = i;
             }
         }
-        return best;
-    }
-
-    bool time_exceeded() const {
-        auto now = std::chrono::high_resolution_clock::now();
-        double elapsed = std::chrono::duration<double>(now - start_time_).count();
-        return elapsed > max_time_sec_;
-    }
-
-    double compute_energy(const std::vector<int>& assignment) const {
-        double energy = 0;
-        for (int e = 0; e < (int)pairs_.size(); e++)
-            energy += compat_[e][assignment[pairs_[e].first] * K_ + assignment[pairs_[e].second]];
-        return energy;
-    }
-
-    void update_best(double energy, const std::vector<int>& assignment) {
-        // Lock-free check first
-        if (energy <= best_primal_.load()) return;
-
-        #ifdef _OPENMP
-        omp_set_lock(&assignment_lock_);
-        #endif
-        if (energy > best_primal_.load()) {
-            best_primal_.store(energy);
-            best_assignment_.clear();
-            for (int i = 0; i < N_; i++)
-                best_assignment_[i] = assignment[i];
-        }
-        #ifdef _OPENMP
-        omp_unset_lock(&assignment_lock_);
-        #endif
-    }
-
-    // Open subproblems per thread in the parallel frontier. Subtree sizes vary
-    // by orders of magnitude, so several per thread keep the dynamic schedule
-    // balanced.
-    static constexpr int kSubproblemsPerThread = 8;
-
-    struct Subproblem {
-        std::vector<int> assignment;
-        double ub;
-    };
-
-    bool budget_exhausted() const {
-        return nodes_explored_.load() > max_nodes_ || time_exceeded();
-    }
-
-    /**
-     * Expand the tree breadth-first from the root until at least `target`
-     * open subproblems remain (or the tree is exhausted). Pruned children are
-     * dropped and complete assignments are scored, so every subproblem left
-     * in the frontier still needs a search.
-     */
-    std::vector<Subproblem> build_frontier(const std::vector<int>& root, double root_ub,
-                                           int target, int& depth) {
-        std::vector<Subproblem> frontier;
-        frontier.push_back({root, root_ub});
-        depth = 0;
-
-        while ((int)frontier.size() < target && !budget_exhausted()) {
-            std::vector<Subproblem> next;
-            for (auto& sp : frontier) {
-                if (sp.ub <= best_primal_.load() + 1e-6) continue;
-                int node = choose_branch_node(sp.assignment);
-                if (node < 0) {
-                    update_best(compute_energy(sp.assignment), sp.assignment);
-                    continue;
+        if (!feasible) return closed_;
+        for (double v : factor_max) { sum += v; magnitude += std::abs(v); }
+        double ub = static_cast<double>(sum) + rounding_guard(static_cast<double>(magnitude) + std::abs(best_));
+        s.conditional_bound.assign(s.unary.size(), ub);
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e)
+            for (int d : s.domain[e]) s.conditional_bound[e * k_ + d] = ub + reduced[e * k_ + d];
+        if (prune) for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            auto& domain = s.domain[e];
+            domain.erase(std::remove_if(domain.begin(), domain.end(), [&](int d) {
+                if (ub + reduced[e * k_ + d] < best_ - tolerance_) {
+                    s.active[e * k_ + d] = 0; return true;
                 }
-                nodes_explored_.fetch_add(1);
-                for (int k : feasible_[node]) {
-                    sp.assignment[node] = k;
-                    double cub = compute_node_bound(sp.assignment);
-                    if (cub > best_primal_.load() + 1e-6)
-                        next.push_back({sp.assignment, cub});
+                return false;
+            }), domain.end());
+            if (domain.empty()) return closed_;
+        }
+        return ub;
+    }
+    void decode(const State& s) {
+        struct Choice { int edge, delta; double margin; };
+        std::vector<Choice> choices;
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            double first = closed_, second = closed_; int label = 0;
+            for (int d : s.domain[e]) {
+                double v = s.unary[e * k_ + d];
+                if (v > first) { second = first; first = v; label = d; }
+                else second = std::max(second, v);
+            }
+            choices.push_back({e, label, first - second});
+        }
+        std::stable_sort(choices.begin(), choices.end(), [](const Choice& a, const Choice& b) { return a.margin > b.margin; });
+        UnionFind uf(n_, k_);
+        for (auto choice : choices) {
+            const auto& e = edges_[choice.edge];
+            if (uf.find(e.i) != uf.find(e.j)) uf.join(e.i, e.j, choice.delta);
+        }
+        std::vector<int> lab(n_);
+        for (int i = 0; i < n_; ++i) { uf.find(i); lab[i] = uf.delta[i]; }
+        consider(std::move(lab));
+    }
+    double search(State& state, double inherited, int depth) {
+        if (sufficient(inherited)) return close(inherited);
+        if (expired()) return inherited;
+        if (nodes_ >= max_nodes_) { node_limit_ = true; return inherited; }
+        ++nodes_;
+        if (!propagate(state)) return closed_;
+        double ub = inherited, previous = inherited;
+        int stagnant = 0;
+        // Root work is amortized over all descendants. Later nodes inherit its
+        // messages and domains, instead of restarting the relaxation.
+        int limit = depth == 0 ? 2000 : 100;
+        for (int iter = 0; iter < limit; ++iter) {
+            if (!sweep(state, iter % 2)) return closed_;
+            if (iter % 5 == 4 || triangles_.empty() || expired()) {
+                ub = std::min(ub, bound(state, true));
+                if (sufficient(ub)) return close(ub);
+                if (!propagate(state)) return closed_;
+                if (iter % 20 == 4) decode(state);
+                if (sufficient(ub)) return close(ub);
+                if (expired()) return ub;
+                // Spend a small part of a difficult root search on a stronger
+                // incumbent. Easy instances retain the direct certificate path.
+                if (depth == 0 && iter == 99 && n_ >= 20 &&
+                    ub - best_ > .1 * std::max(1.0, best_)) {
+                    double budget = std::min({5.0, .1 * max_time_, max_time_ - elapsed()});
+                    optrot1d::improve_by_tempering(model_, best_labels_, fixed_cam_, budget, threads_);
+                    best_ = model_.energy(best_labels_);
+                    if (sufficient(ub)) return close(ub);
+                    if (expired()) return ub;
                 }
+                stagnant = previous - ub < 1e-5 ? stagnant + 1 : 0;
+                previous = ub;
+                if (stagnant >= 3 || triangles_.empty()) break;
+                if (depth == 0 && iter >= 499 && ub - best_ > .02 * std::max(1.0, best_)) break;
             }
-            frontier.swap(next);
-            ++depth;
-            if (frontier.empty()) break;
         }
-
-        // Most promising subtrees first.
-        std::sort(frontier.begin(), frontier.end(),
-                  [](const Subproblem& a, const Subproblem& b) { return a.ub > b.ub; });
-        return frontier;
-    }
-
-    /**
-     * Parallel search: split the top of the tree into a frontier of open
-     * subproblems, then run a serial depth-first search on each, with the
-     * subproblems handed out to threads dynamically. Threads share the
-     * incumbent (best_primal_) for pruning.
-     *
-     * Returns the largest bound among the nodes left open when the budget ran
-     * out, or -inf if the search finished.
-     */
-    double parallel_branch(const std::vector<int>& root_assignment, double root_ub) {
-        int threads = 1;
-        #ifdef _OPENMP
-        threads = num_threads_ > 0 ? num_threads_ : omp_get_max_threads();
-        #endif
-
-        int depth = 0;
-        std::vector<Subproblem> frontier = build_frontier(
-            root_assignment, root_ub, threads > 1 ? kSubproblemsPerThread * threads : 1, depth);
-
-        if (verbose_) {
-            std::cout << "  BnB parallel: " << frontier.size()
-                      << " subproblems at depth " << depth
-                      << " on " << threads << " threads" << std::endl;
+        // Branch only between distinct fixed components. Fixing one difference
+        // joins two components, so recursion depth is at most N-1, even though
+        // there are E difference variables.
+        UnionFind uf(n_, k_);
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e)
+            if (state.domain[e].size() == 1) uf.join(edges_[e].i, edges_[e].j, state.domain[e][0]);
+        int branch = -1; double priority = -1;
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            if (state.domain[e].size() <= 1 || uf.find(edges_[e].i) == uf.find(edges_[e].j)) continue;
+            double p = (uf.size[uf.find(edges_[e].i)] + uf.size[uf.find(edges_[e].j)]) /
+                       static_cast<double>(state.domain[e].size());
+            if (p > priority) { priority = p; branch = e; }
         }
-
-        double open_ub = -std::numeric_limits<double>::infinity();
-        #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(threads) reduction(max : open_ub)
-        #endif
-        for (int c = 0; c < (int)frontier.size(); c++) {
-            Subproblem& sp = frontier[c];
-            if (sp.ub <= best_primal_.load() + 1e-6) continue;      // pruned
-            if (budget_exhausted()) {                               // never searched
-                open_ub = std::max(open_ub, sp.ub);
-                continue;
-            }
-            open_ub = std::max(open_ub, branch_serial(sp.assignment, sp.ub));
+        if (branch < 0) {
+            std::vector<int> lab;
+            if (propagate(state, &lab)) consider(std::move(lab), false);
+            return closed_;
         }
-        return open_ub;
-    }
-
-    /**
-     * Serial depth-first search below one node (called from each thread with
-     * its own assignment copy). `ub` is the node's bound, already computed by
-     * the caller. Reads best_primal_ atomically for pruning.
-     *
-     * Returns -inf if the subtree was searched completely (explored or
-     * pruned). If the budget ran out first, returns the largest bound among
-     * the nodes left open, so max(incumbent, return value) bounds every
-     * labeling in the subtree.
-     */
-    double branch_serial(std::vector<int>& assignment, double ub) {
-        constexpr double kClosed = -std::numeric_limits<double>::infinity();
-        nodes_explored_.fetch_add(1);
-        if (ub <= best_primal_.load() + 1e-6) return kClosed;
-        if (budget_exhausted()) return ub;
-
-        int branch_node = choose_branch_node(assignment);
-        if (branch_node < 0) {  // all nodes fixed
-            update_best(compute_energy(assignment), assignment);
-            return kClosed;
-        }
-
-        struct Candidate { int label; double ub; };
+        struct Candidate { int label; double upper; };
         std::vector<Candidate> candidates;
-        candidates.reserve(feasible_[branch_node].size());
-
-        for (int k : feasible_[branch_node]) {
-            assignment[branch_node] = k;
-            double cub = compute_node_bound(assignment);
-            assignment[branch_node] = -1;
-            if (cub > best_primal_.load() + 1e-6)
-                candidates.push_back({k, cub});
+        for (int d : state.domain[branch]) {
+            double upper = std::min(ub, state.conditional_bound[branch * k_ + d]);
+            if (sufficient(upper)) close(upper);
+            else candidates.push_back({d, upper});
         }
-
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) { return a.ub > b.ub; });
-
-        double open_ub = kClosed;
-        for (auto& [label, cub] : candidates) {
-            // Sorted by bound: once one candidate is pruned, so are the rest.
-            if (cub <= best_primal_.load() + 1e-6) break;
-            // Out of budget: the remaining candidates stay open, and this one
-            // has the largest bound among them.
-            if (budget_exhausted()) { open_ub = std::max(open_ub, cub); break; }
-            assignment[branch_node] = label;
-            open_ub = std::max(open_ub, branch_serial(assignment, cub));
-            assignment[branch_node] = -1;
+        int incumbent = mod(best_labels_[edges_[branch].j] - best_labels_[edges_[branch].i]);
+        std::stable_sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b) {
+            if (a.label == incumbent || b.label == incumbent)
+                return a.label == incumbent && b.label != incumbent;
+            return a.upper > b.upper;
+        });
+        double open = closed_;
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            const auto candidate = candidates[index];
+            if (sufficient(ub)) { close(ub); break; }
+            if (sufficient(candidate.upper)) { close(candidate.upper); continue; }
+            if (expired() || nodes_ >= max_nodes_) {
+                if (nodes_ >= max_nodes_) node_limit_ = true;
+                for (std::size_t remaining = index; remaining < candidates.size(); ++remaining)
+                    open = std::max(open, candidates[remaining].upper);
+                break;
+            }
+            State child = state;
+            restrict(child, branch, candidate.label);
+            open = std::max(open, search(child, candidate.upper, depth + 1));
         }
-        return open_ub;
+        return open;
     }
 };
 

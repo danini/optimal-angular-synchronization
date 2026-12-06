@@ -51,15 +51,15 @@ endif()
 # ---------------------------------------------------------------------------
 if(OPTROT1D_BUILD_PYTHON)
     find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
-    find_package(pybind11 CONFIG QUIET)
+    find_package(pybind11 2.12 CONFIG QUIET)
     if(NOT pybind11_FOUND)
         execute_process(
             COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
             OUTPUT_VARIABLE pybind11_DIR
             OUTPUT_STRIP_TRAILING_WHITESPACE)
-        find_package(pybind11 CONFIG REQUIRED)
+        find_package(pybind11 2.12 CONFIG REQUIRED)
     endif()
-    pybind11_add_module(_core src/bindings.cpp)
+    pybind11_add_module(_core src/bindings.cpp src/reference_triangles.cpp src/fusion_escapes.cpp)
     target_link_libraries(_core PRIVATE optrot1d)
     install(TARGETS _core LIBRARY DESTINATION pyoptrot1d)
 endif()

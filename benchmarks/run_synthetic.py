@@ -19,11 +19,11 @@ Examples
 """
 
 import argparse
+from collections import defaultdict
 import json
 import os
 import sys
 import time
-from collections import defaultdict
 
 import numpy as np
 
@@ -41,19 +41,14 @@ SWEEPS = {
 }
 GRAPHS = ["full", "sparse", "sequential"]
 
-
-def run_ours(n, edges, rel):
-    return pyoptrot1d.solve(n, edges, rel).angles
-
-
-METHODS = {
-    "Ours": run_ours,
+BASELINES = {
     "L1-IRLS": l1_irls,
     "Spectral": spectral_sync,
     "CEMP": cemp,
     "CircReg": circular_regression,
     "GNC": gnc,
 }
+ALL_METHODS = ["Ours", *BASELINES]
 
 
 def make_problem(sweep, level, graph, n, seed, noise_deg, outlier_ratio):
@@ -66,27 +61,39 @@ def make_problem(sweep, level, graph, n, seed, noise_deg, outlier_ratio):
     raise ValueError(sweep)
 
 
-def run_sweep(sweep, graph, levels, seeds, methods, n, noise_deg, outlier_ratio):
+def run_sweep(sweep, graph, levels, seeds, methods, n, noise_deg, outlier_ratio, solve_kwargs):
     results = defaultdict(lambda: defaultdict(list))
     for level in levels:
         for s in range(seeds):
             p = make_problem(sweep, level, graph, n, 1000 + s, noise_deg, outlier_ratio)
             edges, rel = p.edges, p.rel_angles.tolist()
             for name in methods:
-                t0 = time.time()
+                t0 = time.perf_counter()
                 try:
-                    est = METHODS[name](p.num_nodes, edges, rel)
+                    if name == "Ours":
+                        res = pyoptrot1d.solve(p.num_nodes, edges, rel, **solve_kwargs)
+                        est = res.angles
+                    else:
+                        res = None
+                        est = BASELINES[name](p.num_nodes, edges, rel)
                 except Exception as exc:  # a failing baseline must not stop the sweep
                     print(f"    {name} failed ({sweep}={level}, seed {1000 + s}): {exc}")
                     continue
-                elapsed = time.time() - t0
+                elapsed = time.perf_counter() - t0
                 err = rotation_errors_deg(est, p.gt_angles)
-                results[name][str(level)].append({
+                record = {
                     "median_error": float(np.median(err)),
                     "mean_error": float(np.mean(err)),
                     "max_error": float(np.max(err)),
                     "time": elapsed,
-                })
+                }
+                if res is not None:
+                    record.update(
+                        certified=bool(res.certified_within_tolerance),
+                        relative_gap=float(res.relative_gap),
+                        termination=res.termination,
+                    )
+                results[name][str(level)].append(record)
         print_level(sweep, level, results, methods)
     return results
 
@@ -109,13 +116,22 @@ def main():
     ap.add_argument("--graph", choices=GRAPHS + ["all"], default="full")
     ap.add_argument("--seeds", type=int, default=10, help="instances per level (paper: 50)")
     ap.add_argument("--nodes", type=int, default=50, help="number of nodes N")
-    ap.add_argument("--methods", nargs="+", default=list(METHODS), choices=list(METHODS))
+    ap.add_argument("--methods", nargs="+", default=ALL_METHODS, choices=ALL_METHODS)
     ap.add_argument("--noise", type=float, default=2.0,
                     help="inlier noise (deg) for the outlier and gravity sweeps")
     ap.add_argument("--outlier-ratio", type=float, default=0.5,
                     help="outlier ratio for the noise and gravity sweeps")
     ap.add_argument("--levels", type=float, nargs="+", default=None,
                     help="override the sweep levels")
+    ap.add_argument("--backend", choices=["progressive", "cycle"], default="progressive",
+                    help="certification backend for Ours (default: progressive)")
+    ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
+                    help="device for progressive certification")
+    ap.add_argument("--budget", type=float, default=10.0,
+                    help="certification time budget per instance (s)")
+    ap.add_argument("--relative-gap", type=float, default=0.01,
+                    help="target relative optimality gap for Ours")
+    ap.add_argument("--threads", type=int, default=0, help="CPU worker threads (0 = auto)")
     ap.add_argument("--quick", action="store_true",
                     help="all sweeps and graphs, 3 seeds, a few levels each")
     ap.add_argument("--paper", action="store_true",
@@ -128,13 +144,21 @@ def main():
     seeds = 3 if args.quick else 50 if args.paper else args.seeds
     os.makedirs(args.out_dir, exist_ok=True)
 
+    solve_kwargs = dict(
+        certification_backend=args.backend,
+        certification_device=args.device,
+        bnb_time_budget_s=args.budget,
+        relative_gap_tolerance=args.relative_gap,
+        num_threads=args.threads,
+    )
+
     for graph in graphs:
         for sweep in sweeps:
             full, quick = SWEEPS[sweep]
             levels = args.levels or (quick if args.quick else full)
             print(f"\n== {sweep} sweep, {graph} graph, N={args.nodes}, {seeds} seeds ==", flush=True)
             res = run_sweep(sweep, graph, levels, seeds, args.methods, args.nodes,
-                            args.noise, args.outlier_ratio)
+                            args.noise, args.outlier_ratio, solve_kwargs)
             path = os.path.join(args.out_dir, f"{sweep}_sweep_{graph}.json")
             with open(path, "w") as f:
                 json.dump({m: dict(v) for m, v in res.items()}, f, indent=1)
