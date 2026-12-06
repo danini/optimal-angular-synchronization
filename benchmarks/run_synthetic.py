@@ -168,7 +168,7 @@ def main():
     ap.add_argument("--methods", nargs="+", default=None, choices=ALL_METHODS)
     ap.add_argument("--noise", type=float, default=2.0,
                     help="inlier noise (deg) for the outlier and gravity sweeps")
-    ap.add_argument("--outlier-ratio", type=float, default=0.5,
+    ap.add_argument("--outlier-ratio", type=float, default=0.6,
                     help="outlier ratio for the noise and gravity sweeps")
     ap.add_argument("--levels", type=float, nargs="+", default=None,
                     help="override the sweep levels")

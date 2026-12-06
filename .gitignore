@@ -6,5 +6,6 @@ __pycache__/
 *.so
 *.pyd
 .pytest_cache/
+data/
 results/
 .venv/

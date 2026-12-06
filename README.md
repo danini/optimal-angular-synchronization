@@ -27,6 +27,9 @@ The repository contains:
 * **synthetic evaluation (Fig. 2)**: our solver against ℓ₁-IRLS, Spectral,
   CEMP, CircReg and GNC on fully connected, sparse and sequential graphs under
   outlier, noise and gravity-noise sweeps;
+* **2D pose-graph optimization benchmark (Sec. 4.4 / App. E)**: automatic
+  download and evaluation on six standard planar SLAM pose graphs (INTEL,
+  CSAIL, FR079, MITb, M3500, City10000);
 * **certification benchmark**: end-to-end full-grid certification evaluation
   with independent witness verification.
 
@@ -254,6 +257,29 @@ Pass `--backend cycle` or `--device cpu` to select the solver backend and
 device, and `--pruned-budget` / `--full-budget` to override the per-instance
 certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 
+### 2D pose-graph optimization benchmark (Sec. 4.4 / App. E)
+
+`benchmarks/run_pgo.py` automatically downloads and SHA-256-verifies the six
+planar SLAM pose graphs from [Luca Carlone's MIT datasets page](https://lucacarlone.mit.edu/datasets/)
+(`INTEL`, `CSAIL`, `FR079`, `MITb`, `M3500`, `CITY10000`), corrupts a fraction
+*f* of loop-closure rotations with uniform outliers while keeping odometry
+edges clean, and compares **Ours** (and **Ours+skips**) against **ℓ₁-IRLS**,
+**Spectral**, **CEMP**, **CircReg**, **GNC**, and **Odometry**:
+
+```bash
+# Download and verify all six pose graphs into data/pgo2d/
+python benchmarks/run_pgo.py --download-only
+
+# Fast end-to-end check (INTEL and MITb, f in {0, 0.5}, 2 seeds)
+python benchmarks/run_pgo.py --quick --jobs 4
+
+# Full paper sweep across all six datasets (Tables 3, 8, 9, 10)
+python benchmarks/run_pgo.py --paper --jobs 8
+
+# Native C++ cycle-BnB certification sweep across budgets
+python benchmarks/run_pgo.py --certification
+```
+
 ### Certification benchmark
 
 `benchmarks/run_certification.py` runs `pyoptrot1d.solve` (defaulting to
@@ -312,6 +338,7 @@ benchmarks/                evaluation and plotting scripts
   baselines.py               l1-IRLS, Spectral, CEMP, CircReg, GNC
   run_synthetic.py           Fig. 2 synthetic sweep runner
   plot_synthetic.py          Fig. 2 3x3 grid plotter
+  run_pgo.py                 2D pose-graph optimization downloader & benchmark
   run_certification.py       full-grid certification benchmark runner
 examples/                  Python and C++ quick-start examples
 tests/                     pytest suite (exhaustive certificates and unit checks)
