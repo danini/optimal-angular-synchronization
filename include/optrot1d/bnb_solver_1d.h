@@ -88,10 +88,11 @@ public:
     BnBSolver(int n, int k, const std::vector<std::pair<int, int>>& pairs,
               const std::vector<double>& rel_angles, double search_rad,
               double sigma_rad, int fixed_camera = 0, int fixed_bin = 0,
-              bool verbose = true, int num_threads = 0, double relative_gap_tolerance = .01)
+              bool verbose = true, int num_threads = 0, double relative_gap_tolerance = .01,
+              bool retained_only = false)
         : model_(n, k, pairs, rel_angles, search_rad, sigma_rad), n_(n), k_(k),
           fixed_cam_(fixed_camera), fixed_bin_(fixed_bin), verbose_(verbose),
-          relative_gap_tolerance_(relative_gap_tolerance) {
+          retained_only_(retained_only), relative_gap_tolerance_(relative_gap_tolerance) {
         if (fixed_cam_ < 0 || fixed_cam_ >= n_ || fixed_bin_ < 0 || fixed_bin_ >= k_)
             throw std::invalid_argument("invalid gauge");
         if (!std::isfinite(relative_gap_tolerance_) || relative_gap_tolerance_ < 0 ||
@@ -134,19 +135,37 @@ public:
             }
         }
         normalize(best_labels_);
-        if (max_time_ > 0) optrot1d::improve_by_shifts(model_, best_labels_, fixed_cam_);
+        if (retained_only_) build_retained_domains(best_labels_);
+        if (max_time_ > 0) improve_shifts(best_labels_);
         best_ = model_.energy(best_labels_);
         State root;
         root.domain.resize(edges_.size());
-        root.active.assign(edges_.size() * k_, 1);
-        root.unary.resize(edges_.size() * k_);
+        root.active.assign(edges_.size() * k_, 0);
+        root.unary.assign(edges_.size() * k_, 0.0);
         root.message.assign(triangles_.size() * 3 * k_, 0.0);
         long double root_sum = 0;
         for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
-            root.domain[e].resize(k_);
-            std::iota(root.domain[e].begin(), root.domain[e].end(), 0);
-            std::copy(edges_[e].weight.begin(), edges_[e].weight.end(), root.unary.begin() + e * k_);
-            root_sum += *std::max_element(edges_[e].weight.begin(), edges_[e].weight.end());
+            if (retained_only_) {
+                const auto& di = retained_domains_[edges_[e].i];
+                const auto& dj = retained_domains_[edges_[e].j];
+                for (int a : di)
+                    for (int b : dj)
+                        root.active[e * k_ + mod(b - a)] = 1;
+                double mx = closed_;
+                for (int d = 0; d < k_; ++d) {
+                    if (!root.active[e * k_ + d]) continue;
+                    root.domain[e].push_back(d);
+                    root.unary[e * k_ + d] = edges_[e].weight[d];
+                    mx = std::max(mx, edges_[e].weight[d]);
+                }
+                root_sum += mx;
+            } else {
+                root.domain[e].resize(k_);
+                std::iota(root.domain[e].begin(), root.domain[e].end(), 0);
+                std::fill(root.active.begin() + e * k_, root.active.begin() + (e + 1) * k_, 1);
+                std::copy(edges_[e].weight.begin(), edges_[e].weight.end(), root.unary.begin() + e * k_);
+                root_sum += *std::max_element(edges_[e].weight.begin(), edges_[e].weight.end());
+            }
         }
         double root_bound = static_cast<double>(root_sum) + rounding_guard(static_cast<double>(root_sum));
         double open = search(root, root_bound, 0);
@@ -174,16 +193,27 @@ public:
 private:
     optrot1d::CircularMRF model_;
     int n_, k_, fixed_cam_, fixed_bin_, threads_;
-    bool verbose_, time_limit_ = false, node_limit_ = false;
+    bool verbose_, retained_only_ = false, time_limit_ = false, node_limit_ = false;
     double relative_gap_tolerance_;
     std::vector<Edge> edges_;
     std::vector<Triangle> triangles_;
     std::vector<std::vector<int>> colors_;
+    std::vector<unsigned char> retained_allowed_;
+    std::vector<std::vector<int>> retained_domains_;
     std::vector<int> best_labels_;
     double best_ = closed_, closed_bound_ = closed_, max_time_ = 0;
     long long nodes_ = 0, max_nodes_ = 0;
     Clock::time_point start_;
 
+    static int ctz64(std::uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctzll(x);
+#else
+        int n = 0;
+        while ((x & 1ULL) == 0) { x >>= 1; ++n; }
+        return n;
+#endif
+    }
     int mod(int a) const { a %= k_; return a < 0 ? a + k_ : a; }
     double elapsed() const { return std::chrono::duration<double>(Clock::now() - start_).count(); }
     bool expired() {
@@ -204,6 +234,66 @@ private:
         int shift = fixed_bin_ - lab[fixed_cam_];
         for (int& a : lab) a = mod(a + shift);
     }
+    void build_retained_domains(const std::vector<int>& center) {
+        retained_allowed_.assign(n_ * k_, 0);
+        retained_domains_.assign(n_, {});
+        std::vector<double> scores(k_);
+        for (int i = 0; i < n_; ++i) {
+            if (i == fixed_cam_) {
+                retained_allowed_[i * k_ + fixed_bin_] = 1;
+                retained_domains_[i] = {fixed_bin_};
+                continue;
+            }
+            model_.conditional_scores(i, center, scores);
+            const double cutoff = 0.3 * (*std::max_element(scores.begin(), scores.end()));
+            int count = 0;
+            for (int a = 0; a < k_; ++a) {
+                if (scores[a] >= cutoff || a == center[i]) {
+                    retained_allowed_[i * k_ + a] = 1;
+                    ++count;
+                }
+            }
+            if (count < 3) {
+                for (int delta = -2; delta <= 2; ++delta)
+                    retained_allowed_[i * k_ + mod(center[i] + delta)] = 1;
+            }
+            for (int a = 0; a < k_; ++a)
+                if (retained_allowed_[i * k_ + a]) retained_domains_[i].push_back(a);
+        }
+    }
+    bool in_retained(const std::vector<int>& lab) const {
+        if (!retained_only_) return true;
+        for (int i = 0; i < n_; ++i)
+            if (!retained_allowed_[i * k_ + lab[i]]) return false;
+        return true;
+    }
+    bool improve_shifts(std::vector<int>& lab) const {
+        if (!retained_only_) return optrot1d::improve_by_shifts(model_, lab, fixed_cam_);
+        double best = model_.energy(lab);
+        bool improved = false;
+        for (int pass = 0; pass < 4; ++pass) {
+            bool changed = false;
+            for (int step : {1, -1, 2, -2, 4, -4}) {
+                auto proposal = lab;
+                bool any_move = false;
+                for (int i = 0; i < n_; ++i) if (i != fixed_cam_) {
+                    int cand = mod(lab[i] + step);
+                    if (retained_allowed_[i * k_ + cand]) {
+                        proposal[i] = cand;
+                        if (cand != lab[i]) any_move = true;
+                    }
+                }
+                if (!any_move) continue;
+                auto candidate = optrot1d::fuse(model_, lab, proposal, fixed_cam_);
+                double score = model_.energy(candidate);
+                if (score > best + 1e-10) {
+                    lab = std::move(candidate); best = score; changed = improved = true;
+                }
+            }
+            if (!changed) break;
+        }
+        return improved;
+    }
     void polish(std::vector<int>& lab) const {
         std::vector<double> scores(k_);
         for (int iter = 0; iter < 100; ++iter) {
@@ -212,7 +302,13 @@ private:
                 int i = iter % 2 ? n_ - ii - 1 : ii;
                 if (i == fixed_cam_) continue;
                 model_.conditional_scores(i, lab, scores);
-                int a = static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+                int a = lab[i];
+                if (retained_only_) {
+                    for (int cand : retained_domains_[i])
+                        if (scores[cand] > scores[a] + 1e-12) a = cand;
+                } else {
+                    a = static_cast<int>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+                }
                 if (scores[a] > scores[lab[i]] + 1e-12) { lab[i] = a; changed = true; }
             }
             if (!changed) break;
@@ -220,9 +316,10 @@ private:
     }
     void consider(std::vector<int> lab, bool local_search = true) {
         normalize(lab);
+        if (!in_retained(lab)) return;
         if (local_search) {
             polish(lab);
-            if (optrot1d::improve_by_shifts(model_, lab, fixed_cam_)) polish(lab);
+            if (improve_shifts(lab)) polish(lab);
         }
         double score = model_.energy(lab);
         if (score > best_) { best_ = score; best_labels_ = std::move(lab); }
@@ -380,9 +477,106 @@ private:
             if (!s.active[e * k_ + d]) return false;
             if (s.domain[e].size() > 1) restrict(s, e, d);
         }
+        if (!retained_only_) {
+            if (labeling) {
+                labeling->resize(n_);
+                for (int i = 0; i < n_; ++i) { uf.find(i); (*labeling)[i] = uf.delta[i]; }
+            }
+            return true;
+        }
+        // In retained_only mode, every connected component r of fixed differences
+        // has a single free gauge shift s_r such that x_u = (s_r + delta[u]) mod K
+        // must lie in retained_domains_[u] for every u in component r.
+        const int words = (k_ + 63) / 64;
+        const std::uint64_t last_mask = (k_ % 64) ? ((std::uint64_t(1) << (k_ % 64)) - 1) : ~std::uint64_t(0);
+        std::vector<std::uint64_t> comp_mask(static_cast<std::size_t>(n_) * words);
+        std::vector<std::uint64_t> u_mask(words);
+        for (int pass = 0; ; ++pass) {
+            for (int r = 0; r < n_; ++r) {
+                if (uf.parent[r] != r) continue;
+                for (int w = 0; w < words; ++w)
+                    comp_mask[static_cast<std::size_t>(r) * words + w] =
+                        (w + 1 == words) ? last_mask : ~std::uint64_t(0);
+            }
+            for (int u = 0; u < n_; ++u) {
+                int r = uf.find(u);
+                int du = uf.delta[u];
+                std::fill(u_mask.begin(), u_mask.end(), 0);
+                for (int a : retained_domains_[u]) {
+                    int shift = mod(a - du);
+                    u_mask[shift >> 6] |= std::uint64_t(1) << (shift & 63);
+                }
+                std::uint64_t any = 0;
+                for (int w = 0; w < words; ++w) {
+                    auto& cell = comp_mask[static_cast<std::size_t>(r) * words + w];
+                    cell &= u_mask[w];
+                    any |= cell;
+                }
+                if (any == 0) return false;
+            }
+            if (pass == 4) break;
+            bool newly_fixed = false;
+            for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+                auto& dom = s.domain[e];
+                if (dom.size() <= 1) continue;
+                const auto& edge = edges_[e];
+                int ri = uf.find(edge.i), rj = uf.find(edge.j);
+                if (ri == rj) {
+                    int d = mod(uf.delta[edge.j] - uf.delta[edge.i]);
+                    if (!s.active[e * k_ + d]) return false;
+                    restrict(s, e, d);
+                    continue;
+                }
+                int base = mod(uf.delta[edge.j] - uf.delta[edge.i]);
+                if (words == 1) {
+                    const std::uint64_t mi = comp_mask[ri], mj = comp_mask[rj];
+                    dom.erase(std::remove_if(dom.begin(), dom.end(), [&](int d) {
+                        int sh = mod(d - base);
+                        std::uint64_t rot = sh == 0 ? mi : (((mi << sh) | (mi >> (k_ - sh))) & last_mask);
+                        if ((rot & mj) == 0) { s.active[e * k_ + d] = 0; return true; }
+                        return false;
+                    }), dom.end());
+                } else {
+                    const std::uint64_t* mi = comp_mask.data() + static_cast<std::size_t>(ri) * words;
+                    const std::uint64_t* mj = comp_mask.data() + static_cast<std::size_t>(rj) * words;
+                    dom.erase(std::remove_if(dom.begin(), dom.end(), [&](int d) {
+                        int sh = mod(d - base);
+                        for (int w = 0; w < words; ++w) {
+                            std::uint64_t bits = mi[w];
+                            while (bits) {
+                                int si = (w << 6) + ctz64(bits);
+                                bits &= bits - 1;
+                                int sj = si + sh;
+                                if (sj >= k_) sj -= k_;
+                                if ((mj[sj >> 6] >> (sj & 63)) & 1) return false;
+                            }
+                        }
+                        s.active[e * k_ + d] = 0;
+                        return true;
+                    }), dom.end());
+                }
+                if (dom.empty()) return false;
+                if (dom.size() == 1) {
+                    if (!uf.join(edge.i, edge.j, dom[0])) return false;
+                    newly_fixed = true;
+                }
+            }
+            if (!newly_fixed) break;
+        }
         if (labeling) {
+            std::vector<int> shift(n_, 0);
+            for (int r = 0; r < n_; ++r) {
+                if (uf.parent[r] != r) continue;
+                for (int w = 0; w < words; ++w) {
+                    std::uint64_t bits = comp_mask[static_cast<std::size_t>(r) * words + w];
+                    if (bits) { shift[r] = (w << 6) + ctz64(bits); break; }
+                }
+            }
             labeling->resize(n_);
-            for (int i = 0; i < n_; ++i) { uf.find(i); (*labeling)[i] = uf.delta[i]; }
+            for (int i = 0; i < n_; ++i) {
+                int r = uf.find(i);
+                (*labeling)[i] = mod(shift[r] + uf.delta[i]);
+            }
         }
         return true;
     }
@@ -484,6 +678,20 @@ private:
         }
         std::vector<int> lab(n_);
         for (int i = 0; i < n_; ++i) { uf.find(i); lab[i] = uf.delta[i]; }
+        normalize(lab);
+        if (retained_only_) {
+            for (int i = 0; i < n_; ++i) {
+                if (retained_allowed_[i * k_ + lab[i]]) continue;
+                int best_a = retained_domains_[i].front();
+                int best_dist = k_;
+                for (int a : retained_domains_[i]) {
+                    int dist = std::abs(a - lab[i]);
+                    dist = std::min(dist, k_ - dist);
+                    if (dist < best_dist) { best_dist = dist; best_a = a; }
+                }
+                lab[i] = best_a;
+            }
+        }
         consider(std::move(lab));
     }
     double search(State& state, double inherited, int depth) {
@@ -511,7 +719,14 @@ private:
                 if (depth == 0 && iter == 99 && n_ >= 20 &&
                     ub - best_ > .1 * std::max(1.0, best_)) {
                     double budget = std::min({5.0, .1 * max_time_, max_time_ - elapsed()});
-                    optrot1d::improve_by_tempering(model_, best_labels_, fixed_cam_, budget, threads_);
+                    if (retained_only_) {
+                        if (fixed_cam_ == 0 && fixed_bin_ == 0) {
+                            auto cand = optrot1d::polish_retained(model_, retained_domains_, best_labels_, budget);
+                            if (model_.energy(cand) > best_) best_labels_ = std::move(cand);
+                        }
+                    } else {
+                        optrot1d::improve_by_tempering(model_, best_labels_, fixed_cam_, budget, threads_);
+                    }
                     best_ = model_.energy(best_labels_);
                     if (sufficient(ub)) return close(ub);
                     if (expired()) return ub;

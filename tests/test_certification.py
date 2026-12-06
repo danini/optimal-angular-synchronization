@@ -170,6 +170,66 @@ def test_relative_certificates_cover_the_full_label_space(tolerance):
         assert result.energy >= (1 - tolerance) * exact - 1e-9
 
 
+@pytest.mark.parametrize("seed,bins,n,sigma", [
+    (0, 8, 5, 35), (1, 16, 5, 15), (2, 16, 4, 10), (3, 64, 4, 5), (4, 128, 3, 5),
+])
+def test_cycle_retained_only_against_enumeration(seed, bins, n, sigma):
+    from pyoptrot1d._certification.fourier import coefficients
+    from pyoptrot1d._certification.retained import icm_domains
+
+    rng = np.random.RandomState(seed)
+    edges = [(i, j) for i in range(n) for j in range(i + 1, n) if rng.rand() < 0.85]
+    if not edges:
+        edges = [(0, 1)]
+    if seed % 2 == 0:
+        edges += [(1, 0)]
+    rel = rng.uniform(0, 2 * np.pi, len(edges))
+
+    # Phase 1 ICM + TRW-S defines the retained box.
+    phase1 = pyoptrot1d.solve(
+        n, edges, rel, num_bins=bins, inlier_threshold_deg=sigma,
+        num_levels=bins.bit_length() - 1, use_irls=False,
+        num_threads=1, skip_bnb=True, relative_gap_tolerance=0,
+        certification_backend="cycle",
+    )
+    c = coefficients(n, bins, edges, rel, sigma)
+    domains = icm_domains(c, phase1.coarse_labels)
+    choices = [np.flatnonzero(row).tolist() for row in domains]
+    retained_labels = np.array(list(itertools.product(*choices)), dtype=int)
+    retained_opt = scores(retained_labels, edges, rel, bins, sigma).max()
+
+    for budget, limit in [(0.001, 1), (3.0, 10000)]:
+        result = pyoptrot1d.solve(
+            n, edges, rel, num_bins=bins, inlier_threshold_deg=sigma,
+            num_levels=bins.bit_length() - 1, use_irls=False,
+            num_threads=1, bnb_time_budget_s=budget, bnb_max_nodes=limit,
+            relative_gap_tolerance=0, certification_backend="cycle",
+            retained_only=True,
+        )
+        assert domains[np.arange(n), result.coarse_labels].all()
+        witness = scores(result.coarse_labels, edges, rel, bins, sigma)[0]
+        assert witness == pytest.approx(result.energy, abs=1e-9)
+        assert result.energy <= retained_opt + 1e-9
+        assert result.upper_bound >= retained_opt - 1e-9
+        if result.certified:
+            assert retained_opt - result.energy <= 1.01e-6
+        if budget == 3.0:
+            assert result.certified
+
+
+def test_cycle_retained_only_disconnected_graph():
+    edges = [(1, 2), (2, 3), (3, 1), (4, 5)]
+    rel = np.deg2rad([10, 25, -30, 80])
+    result = pyoptrot1d.solve(
+        6, edges, rel, num_threads=2, relative_gap_tolerance=0.0,
+        certification_backend="cycle", retained_only=True,
+    )
+    assert result.certified
+    assert len(result.coarse_labels) == 6
+    assert result.upper_bound >= result.energy
+    assert scores(result.coarse_labels, edges, rel, 64, 5)[0] == pytest.approx(result.energy)
+
+
 @pytest.mark.parametrize("tolerance", [-.01, 1., float("nan"), float("inf")])
 def test_invalid_relative_tolerances(tolerance):
     with pytest.raises(ValueError, match="relative_gap_tolerance"):

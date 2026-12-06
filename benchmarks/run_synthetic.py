@@ -190,12 +190,7 @@ def main():
     ap.add_argument("--out-dir", default="results/synthetic")
     args = ap.parse_args()
 
-    if args.methods is None:
-        methods = [m for m in ALL_METHODS if not (args.backend == "cycle" and m == "Ours-Pruned")]
-    else:
-        methods = list(args.methods)
-        if args.backend == "cycle" and "Ours-Pruned" in methods:
-            ap.error("--methods Ours-Pruned requires --backend progressive")
+    methods = list(ALL_METHODS) if args.methods is None else list(args.methods)
 
     pruned_budget = args.pruned_budget if args.pruned_budget is not None else (5.0 if args.quick else 120.0)
     full_budget = args.full_budget if args.full_budget is not None else (10.0 if args.quick else 300.0)

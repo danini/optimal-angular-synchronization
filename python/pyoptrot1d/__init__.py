@@ -35,8 +35,8 @@ __all__ = ["Result", "solve", "certify_progressive", "solve_irls_only", "__versi
 
 # Progressive certification stores an N x N x K float64 coefficient table.
 # Above 2 GiB (N > 2048 at K = 64), dense moment matrices become impractical;
-# solve() falls back to sparse native C++ 'cycle' BnB (or raises MemoryError
-# for retained_only) instead of risking an OS out-of-memory kill.
+# solve() falls back to sparse native C++ 'cycle' BnB (supporting both
+# retained_only and full-grid modes) instead of risking an OS out-of-memory kill.
 _PROGRESSIVE_MAX_TABLE_BYTES = 2 * 1024**3
 
 
@@ -215,8 +215,8 @@ def solve(
         Device for the ``progressive`` backend. ``auto`` (default) uses CUDA
         when available and otherwise runs on CPU.
     retained_only : bool
-        With ``progressive``, certify only the ICM-pruned label box without
-        running full-grid exterior certification.
+        Certify only the ICM-pruned label box without full-grid exterior
+        certification (supported by both ``progressive`` and ``cycle``).
     strict_pruning : bool
         With ``progressive``, continue seeking strict label exclusions after
         certification.
@@ -235,8 +235,8 @@ def solve(
     """
     if certification_backend not in ("progressive", "cycle"):
         raise ValueError("certification_backend must be 'progressive' or 'cycle'")
-    if (strict_pruning or retained_only) and certification_backend != "progressive":
-        raise ValueError("retained_only and strict_pruning require certification_backend='progressive'")
+    if strict_pruning and certification_backend != "progressive":
+        raise ValueError("strict_pruning requires certification_backend='progressive'")
     if retained_only and strict_pruning:
         raise ValueError("retained_only cannot be combined with strict_pruning")
     if certification_device not in ("auto", "cuda", "cpu"):
@@ -278,12 +278,6 @@ def solve(
     if backend == "progressive" and not skip_bnb:
         dense_bytes = n * n * num_bins * 8
         if dense_bytes > _PROGRESSIVE_MAX_TABLE_BYTES:
-            if retained_only:
-                raise MemoryError(
-                    f"retained_only progressive certification requires a "
-                    f"{dense_bytes / 1e9:.1f} GB dense N x N x K table for "
-                    f"N={n}, K={num_bins} (limit: {_PROGRESSIVE_MAX_TABLE_BYTES / 1e9:.1f} GB)"
-                )
             warnings.warn(
                 f"graph size N={n}, K={num_bins} requires a {dense_bytes / 1e9:.1f} GB "
                 f"dense table for progressive certification; falling back to sparse "
@@ -362,6 +356,7 @@ def solve(
         num_threads=num_threads,
         relative_gap_tolerance=relative_gap_tolerance,
         polish_coarse=False,
+        retained_only=retained_only,
     )
     return _to_result(n, out)
 

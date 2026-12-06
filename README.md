@@ -144,7 +144,7 @@ python examples/quickstart.py --device cpu
 | `relative_gap_tolerance` | `0.01` | stop once a full-grid bound proves `energy >= (1 - tol) * optimum`; `0` requests absolute gap ≤ 10⁻⁶ |
 | `certification_backend` | `"progressive"` | `"progressive"` (default; falls back to `"cycle"` if Torch is not installed) or `"cycle"` (native C++ cycle BnB) |
 | `certification_device` | `"auto"` | `"auto"` (CUDA if available, else CPU), `"cuda"`, or `"cpu"` for `"progressive"` |
-| `retained_only` | `False` | with `"progressive"`, certify only the ICM-pruned label box |
+| `retained_only` | `False` | certify only the ICM-pruned label box (supported by both `"progressive"` and `"cycle"`) |
 | `strict_pruning` | `False` | with `"progressive"`, keep seeking strict optimum-preserving label exclusions after certification |
 | `num_threads` | `0` | parallel worker threads (`0` = OpenMP default for `"cycle"`, up to 6 for `"progressive"`) |
 | `skip_bnb` | `False` | skip certification search and keep the multi-start ICM / TRW-S labelling |
@@ -282,10 +282,10 @@ python benchmarks/run_pgo.py --certification
 ```
 
 On the largest graphs (`M3500` and `CITY10000`, *N* > 2048), dense *O*(*N*²*K*)
-moment matrices exceed practical memory, so `Ours-Pruned` is skipped and
-`Ours-Full` automatically falls back to sparse native C++ `"cycle"`
-branch-and-bound. Pass `--pruned-budget` / `--full-budget` to override the
-certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
+moment matrices exceed practical memory, so both `Ours-Pruned` and `Ours-Full`
+automatically fall back to sparse native C++ `"cycle"` branch-and-bound. Pass
+`--pruned-budget` / `--full-budget` to override the certification budgets
+(defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 
 ### Certification benchmark
 

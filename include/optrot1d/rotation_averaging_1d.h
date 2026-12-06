@@ -242,7 +242,8 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     // potentials); <= 0 uses the OpenMP default (OMP_NUM_THREADS, else all cores).
     int num_threads = 0,
     double relative_gap_tolerance = .01,
-    bool polish_coarse = false)
+    bool polish_coarse = false,
+    bool retained_only = false)
 {
     using Clock = std::chrono::high_resolution_clock;
     RotAvg1DResult result;
@@ -390,7 +391,8 @@ inline RotAvg1DResult solve_1d_rotation_averaging(
     if (!gap_closed && !skip_bnb) {
         auto t_bnb = Clock::now();
         bnb::BnBSolver bnb_solver(N, K, pairs, rel_angles,
-            search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads, relative_gap_tolerance);
+            search_rad, sigma_rad, 0, fixed_bin, verbose, num_threads, relative_gap_tolerance,
+            retained_only);
         // Budget: bnb_time_budget_s wall-clock time, bnb_max_nodes nodes.
         // Warm-start BnB with the Phase-1 incumbent (best of ICM and TRW-S).
         auto bnb_result = bnb_solver.solve(num_restarts, bnb_max_nodes,

@@ -105,10 +105,6 @@ OURS_PARAMS = dict(
 
 # CEMP's pure-Python 3-cycle loop is intractable on City10000's 64k edges (App. E).
 CITY10000_SKIP_METHODS = ("CEMP",)
-# Dense O(N^2 K) moment matrices for retained-only progressive certification exceed
-# practical memory above N=2048 (M3500 and CITY10000); Ours-Full falls back to sparse
-# native C++ cycle BnB on those graphs.
-PRUNED_MAX_NODES = 2048
 
 
 def _warmup_cuda(backend: str, device: str):
@@ -456,18 +452,9 @@ def run_dataset(
         flush=True,
     )
 
-    use_methods = []
-    for m in methods:
-        if name == "CITY10000" and m in CITY10000_SKIP_METHODS:
-            continue
-        if m == "Ours-Pruned" and n_nodes > PRUNED_MAX_NODES:
-            print(
-                f"   skipping Ours-Pruned on {name} (N={n_nodes} > {PRUNED_MAX_NODES} "
-                f"dense moment-matrix limit)",
-                flush=True,
-            )
-            continue
-        use_methods.append(m)
+    use_methods = [
+        m for m in methods if not (name == "CITY10000" and m in CITY10000_SKIP_METHODS)
+    ]
 
     results = {m: {} for m in use_methods}
     results["_meta"] = {
@@ -769,12 +756,7 @@ def main():
 
     OURS_PARAMS["inlier_threshold_deg"] = args.threshold
 
-    if args.methods is None:
-        methods = [m for m in ALL_METHODS if not (args.backend == "cycle" and m == "Ours-Pruned")]
-    else:
-        methods = list(args.methods)
-        if args.backend == "cycle" and "Ours-Pruned" in methods:
-            ap.error("--methods Ours-Pruned requires --backend progressive")
+    methods = list(ALL_METHODS) if args.methods is None else list(args.methods)
 
     pruned_budget = args.pruned_budget if args.pruned_budget is not None else (5.0 if args.quick else 120.0)
     full_budget = args.full_budget if args.full_budget is not None else (10.0 if args.quick else 300.0)

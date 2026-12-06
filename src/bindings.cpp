@@ -150,7 +150,8 @@ PYBIND11_MODULE(_core, m) {
            long long bnb_max_nodes,
            int num_threads,
            double relative_gap_tolerance,
-           bool polish_coarse) {
+           bool polish_coarse,
+           bool retained_only) {
             RotAvg1DResult result;
             {
                 py::gil_scoped_release release;
@@ -159,7 +160,8 @@ PYBIND11_MODULE(_core, m) {
                     num_levels, sigma_deg, classification_threshold_deg,
                     bridge_components, use_irls, use_l1, verbose, skip_bnb,
                     initial_bits_override, bnb_time_budget_s, bnb_max_nodes,
-                    num_threads, relative_gap_tolerance, polish_coarse);
+                    num_threads, relative_gap_tolerance, polish_coarse,
+                    retained_only);
             }
             return to_python(result);
         },
@@ -181,6 +183,7 @@ PYBIND11_MODULE(_core, m) {
         py::arg("num_threads") = 0,
         py::arg("relative_gap_tolerance") = .01,
         py::arg("polish_coarse") = false,
+        py::arg("retained_only") = false,
         "Low-level solver. Returns (angles_dict, inlier_mask, edge_errors, info).");
 
     m.def("solve_1d_irls_only",
