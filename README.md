@@ -253,6 +253,14 @@ python benchmarks/run_synthetic.py --paper
 python benchmarks/plot_synthetic.py --results results/synthetic --out results/synthetic/benchmark_grid.pdf
 ```
 
+[![Median angular error of all methods against outlier ratio, noise and gravity noise on fully connected, sparse and sequential graphs](docs/benchmark_grid.png)](docs/benchmark_grid.pdf)
+
+*Median angular error against outlier ratio (top), measurement noise (middle)
+and gravity noise (bottom) on fully connected, sparse and sequential graphs,
+produced by `run_synthetic.py --quick` (3 seeds per level) and
+`plot_synthetic.py`. Click the figure for the PDF; `--paper` gives the
+50-seed version of Fig. 2.*
+
 Pass `--backend cycle` or `--device cpu` to select the solver backend and
 device, and `--pruned-budget` / `--full-budget` to override the per-instance
 certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
