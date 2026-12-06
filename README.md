@@ -295,6 +295,25 @@ automatically fall back to sparse native C++ `"cycle"` branch-and-bound. Pass
 `--pruned-budget` / `--full-budget` to override the certification budgets
 (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 
+Median heading error and runtime with half of the loop closures corrupted
+(*f* = 0.5, one corruption seed per dataset, as run by `--quick`); best error per
+dataset in bold:
+
+| method | INTEL | CSAIL | FR079 | MITb | M3500 | CITY10000 |
+|---|---|---|---|---|---|---|
+| Ours-MRF | **0.76°** (0.9 s) | **0.52°** (0.7 s) | **0.99°** (0.8 s) | **53.75°** (0.5 s) | **3.64°** (4.5 s) | **0.90°** (66.7 s) |
+| Ours-Pruned | **0.76°** (5.5 s) | **0.52°** (6.4 s) | **0.99°** (11.0 s) | **53.75°** (8.8 s) | — | — |
+| Ours-Full | **0.76°** (34.5 s) | **0.52°** (21.1 s) | **0.99°** (17.9 s) | **53.75°** (15.0 s) | 3.78° (14.5 s) | **0.90°** (76.6 s) |
+| ℓ₁-IRLS | 37.14° (0.1 s) | 60.62° (0.0 s) | 1.78° (0.0 s) | 72.65° (0.0 s) | 64.16° (0.3 s) | 66.47° (18.3 s) |
+| Spectral | 45.97° (5.5 s) | 78.45° (4.1 s) | 86.66° (4.1 s) | 65.08° (5.6 s) | 77.13° (8.3 s) | 104.40° (5.4 s) |
+| CEMP | 62.67° (6.3 s) | 78.15° (3.3 s) | 96.89° (4.3 s) | 54.46° (5.5 s) | 73.76° (8.7 s) | — |
+| CircReg | 43.26° (6.6 s) | 80.40° (4.1 s) | 70.10° (4.6 s) | 83.54° (5.8 s) | 67.55° (9.9 s) | 78.09° (21.8 s) |
+| GNC | 50.74° (6.1 s) | 79.11° (4.1 s) | 66.97° (4.3 s) | 86.79° (5.4 s) | 70.32° (9.0 s) | 106.93° (10.6 s) |
+| Odometry | 42.37° (0.0 s) | 1.90° (0.0 s) | 1.90° (0.0 s) | 82.57° (0.0 s) | 20.22° (0.0 s) | 18.81° (0.0 s) |
+
+— : no result. CEMP is skipped on CITY10000 because its pure-Python 3-cycle
+loop is intractable on 64k edges.
+
 ### Certification benchmark
 
 `benchmarks/run_certification.py` runs `pyoptrot1d.solve` (defaulting to
