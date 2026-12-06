@@ -3,12 +3,13 @@
 Downloads the six standard planar SLAM pose graphs distributed with Carlone & Censi (TRO'14)
 (INTEL, CSAIL, FR079, MITb, M3500, City10000), corrupts a fraction f of loop-closure
 rotations with Uniform[0, 2*pi) outliers while keeping odometry edges clean, and evaluates
-our solver alongside l1-IRLS, Spectral, CEMP, CircReg, GNC, and Odometry dead-reckoning.
+our three solver variants (Ours-MRF, Ours-Pruned, Ours-Full) alongside l1-IRLS, Spectral,
+CEMP, CircReg, GNC, and Odometry dead-reckoning.
 
 Examples
 --------
     python benchmarks/run_pgo.py --download-only                 # fetch all 6 datasets
-    python benchmarks/run_pgo.py --quick                         # fast check (INTEL + MITb)
+    python benchmarks/run_pgo.py --quick --jobs 4                # all 6 datasets, f=0.5
     python benchmarks/run_pgo.py --datasets INTEL CSAIL --jobs 4 # selected datasets
     python benchmarks/run_pgo.py --paper --jobs 8                # full paper sweep
     python benchmarks/run_pgo.py --certification                 # BnB certification sweep
@@ -103,6 +104,25 @@ OURS_PARAMS = dict(
 
 # CEMP's pure-Python 3-cycle loop is intractable on City10000's 64k edges (App. E).
 CITY10000_SKIP_METHODS = ("CEMP",)
+# Dense O(N^2 K) moment matrices for retained-only progressive certification exceed
+# practical memory above N=2048 (M3500 and CITY10000); Ours-Full falls back to sparse
+# native C++ cycle BnB on those graphs.
+PRUNED_MAX_NODES = 2048
+
+
+def _warmup_cuda(backend: str, device: str):
+    if backend != "progressive" or device == "cpu":
+        return
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            a = torch.eye(4, device="cuda")
+            _ = a @ a
+            torch.linalg.eigvalsh(a)
+            torch.cuda.synchronize()
+    except ImportError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -209,26 +229,6 @@ def corrupt_loops(rel_angles, odom_mask, frac: float, seed: int):
     return rel, inlier_mask
 
 
-def augment_skips(n_nodes, pairs, rel_angles, odom_mask, scales=(8, 64)):
-    """Append composed-odometry skip edges at dyadic scales to deter chain folding."""
-    step = {}
-    for k, (i, j) in enumerate(pairs):
-        if not odom_mask[k]:
-            continue
-        lo = i if j == i + 1 else j
-        d = rel_angles[k] if j == i + 1 else (-rel_angles[k]) % (2.0 * np.pi)
-        step[lo] = d
-    odo = np.zeros(n_nodes)
-    for p in range(1, n_nodes):
-        odo[p] = (odo[p - 1] + step.get(p - 1, 0.0)) % (2.0 * np.pi)
-    aug_pairs, aug_rel = list(pairs), list(rel_angles)
-    for s in scales:
-        for i in range(0, n_nodes - s, s):
-            aug_pairs.append((i, i + s))
-            aug_rel.append((odo[i + s] - odo[i]) % (2.0 * np.pi))
-    return aug_pairs, np.array(aug_rel, dtype=np.float64)
-
-
 # ---------------------------------------------------------------------------
 # Scalable baseline shims (algorithms identical to baselines.py; dense -> sparse)
 # ---------------------------------------------------------------------------
@@ -317,9 +317,8 @@ def odometry_deadreckoning(n_nodes, pairs, rel_angles, **kwargs):
 # Make CEMP and CircReg use the sparse spectral solver on large pose graphs.
 baselines.spectral_sync = spectral_sync_sparse
 
-METHODS = {
-    "Ours": None,
-    "Ours+skips": None,
+OURS_METHODS = ["Ours-MRF", "Ours-Pruned", "Ours-Full"]
+BASELINES = {
     "L1-IRLS": baselines.l1_irls,
     "Spectral": spectral_sync_sparse,
     "CEMP": baselines.cemp,
@@ -327,6 +326,7 @@ METHODS = {
     "GNC": gnc_sparse,
     "Odometry": odometry_deadreckoning,
 }
+ALL_METHODS = [*OURS_METHODS, *BASELINES]
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +409,7 @@ def compute_pseudo_gt(name: str, n_nodes, pairs, rel_angles, cache_dir: Path, nu
 
 def _run_baseline(method_name, n_nodes, pairs, rel_list, gt_angles, gt_inlier_mask):
     baselines.spectral_sync = spectral_sync_sparse
-    fn = METHODS[method_name]
+    fn = BASELINES[method_name]
     t0 = time.perf_counter()
     try:
         est = fn(n_nodes, pairs, rel_list)
@@ -430,7 +430,9 @@ def run_dataset(
     out_dir: Path,
     *,
     allow_download: bool,
-    num_threads: int,
+    solve_kwargs: dict,
+    pruned_budget: float,
+    full_budget: float,
     executor=None,
 ):
     path = ensure_dataset(name, data_dir, allow_download=allow_download)
@@ -444,16 +446,28 @@ def run_dataset(
     if (n_nodes, len(pairs)) != expected:
         print(f"   WARNING: expected N={expected[0]} E={expected[1]}", flush=True)
 
-    gt_angles, gt_meta = compute_pseudo_gt(name, n_nodes, pairs, rel_angles, data_dir, num_threads)
+    gt_angles, gt_meta = compute_pseudo_gt(
+        name, n_nodes, pairs, rel_angles, data_dir, solve_kwargs["num_threads"]
+    )
     print(
         f"   reference: certified={gt_meta['certified']} "
         f"inliers={gt_meta['inliers']}/{gt_meta['edges']} ({gt_meta['time']:.1f}s)",
         flush=True,
     )
 
-    use_methods = [
-        m for m in methods if not (name == "CITY10000" and m in CITY10000_SKIP_METHODS)
-    ]
+    use_methods = []
+    for m in methods:
+        if name == "CITY10000" and m in CITY10000_SKIP_METHODS:
+            continue
+        if m == "Ours-Pruned" and n_nodes > PRUNED_MAX_NODES:
+            print(
+                f"   skipping Ours-Pruned on {name} (N={n_nodes} > {PRUNED_MAX_NODES} "
+                f"dense moment-matrix limit)",
+                flush=True,
+            )
+            continue
+        use_methods.append(m)
+
     results = {m: {} for m in use_methods}
     results["_meta"] = {
         "N": n_nodes,
@@ -471,28 +485,56 @@ def run_dataset(
 
             futures = []
             for m in use_methods:
-                if m in ("Ours", "Ours+skips"):
+                if m in OURS_METHODS:
                     t0 = time.perf_counter()
-                    if m == "Ours+skips":
-                        ap, ar = augment_skips(n_nodes, pairs, rel_c, odom_mask)
-                        res = pyoptrot1d.solve(
-                            n_nodes, ap, ar, skip_bnb=True, num_threads=num_threads, **OURS_PARAMS
-                        )
-                    else:
-                        res = pyoptrot1d.solve(
-                            n_nodes,
-                            pairs,
-                            rel_c,
-                            skip_bnb=True,
-                            num_threads=num_threads,
-                            **OURS_PARAMS,
-                        )
+                    try:
+                        if m == "Ours-MRF":
+                            res = pyoptrot1d.solve(
+                                n_nodes,
+                                pairs,
+                                rel_c,
+                                skip_bnb=True,
+                                num_threads=solve_kwargs["num_threads"],
+                                **OURS_PARAMS,
+                            )
+                        elif m == "Ours-Pruned":
+                            res = pyoptrot1d.solve(
+                                n_nodes,
+                                pairs,
+                                rel_c,
+                                retained_only=True,
+                                bnb_time_budget_s=pruned_budget,
+                                **solve_kwargs,
+                                **OURS_PARAMS,
+                            )
+                        else:  # Ours-Full
+                            res = pyoptrot1d.solve(
+                                n_nodes,
+                                pairs,
+                                rel_c,
+                                bnb_time_budget_s=full_budget,
+                                **solve_kwargs,
+                                **OURS_PARAMS,
+                            )
+                    except Exception as exc:
+                        per_method[m].append({"error": repr(exc)})
+                        continue
                     met = instance_metrics(
                         res.angles, gt_angles, n_nodes, pairs, rel_c, gt_inl, time.perf_counter() - t0
                     )
+                    if m != "Ours-MRF":
+                        met["certified"] = bool(res.certified)
                     met["timing"] = {
                         k: float(res.timing[k])
-                        for k in ("icm_ms", "graphcut_ms", "classify_ms", "irls_ms", "total_ms")
+                        for k in (
+                            "icm_ms",
+                            "bnb_ms",
+                            "progressive_ms",
+                            "graphcut_ms",
+                            "classify_ms",
+                            "irls_ms",
+                            "total_ms",
+                        )
                         if k in res.timing
                     }
                     per_method[m].append(met)
@@ -518,14 +560,18 @@ def run_dataset(
                 prec = np.mean([r["precision"] for r in ok])
                 rec = np.mean([r["recall"] for r in ok])
                 t = np.mean([r["time"] for r in ok])
+                cert_str = ""
+                if "certified" in ok[0]:
+                    cert = sum(bool(r["certified"]) for r in ok)
+                    cert_str = f"  cert={cert}/{len(ok)}"
                 print(
-                    f"   f={frac:<4g} {m:<10} med={med:6.2f}deg  mean={mean:6.2f}deg  "
-                    f"P/R={prec:.2f}/{rec:.2f}  t={t:6.2f}s",
+                    f"   f={frac:<4g} {m:<11} med={med:6.2f}deg  mean={mean:6.2f}deg  "
+                    f"P/R={prec:.2f}/{rec:.2f}  t={t:6.2f}s{cert_str}",
                     flush=True,
                 )
             else:
                 print(
-                    f"   f={frac:<4g} {m:<10} FAILED: {per_method[m][0].get('error')}",
+                    f"   f={frac:<4g} {m:<11} FAILED: {per_method[m][0].get('error')}",
                     flush=True,
                 )
 
@@ -628,27 +674,57 @@ def main():
         nargs="+",
         choices=list(DATASETS),
         default=None,
-        help="datasets to evaluate (default: all 6, or INTEL MITb under --quick)",
+        help="datasets to evaluate (default: all 6)",
     )
     ap.add_argument(
         "--levels",
         nargs="+",
         type=float,
         default=None,
-        help="loop-closure corruption fractions (default: paper levels per dataset)",
+        help="loop-closure corruption fractions (default: paper levels, or [0.5] under --quick)",
     )
     ap.add_argument(
         "--seeds",
         type=int,
         default=None,
-        help="random seeds per nonzero corruption level (default: paper seed counts)",
+        help="random seeds per nonzero corruption level (default: paper counts, or 1 under --quick)",
     )
     ap.add_argument(
         "--methods",
         nargs="+",
-        choices=list(METHODS),
-        default=list(METHODS),
+        choices=ALL_METHODS,
+        default=None,
         help="methods to evaluate",
+    )
+    ap.add_argument(
+        "--backend",
+        choices=["progressive", "cycle"],
+        default="progressive",
+        help="certification backend for Ours-Pruned / Ours-Full (default: progressive)",
+    )
+    ap.add_argument(
+        "--device",
+        choices=["auto", "cuda", "cpu"],
+        default="auto",
+        help="device for progressive certification",
+    )
+    ap.add_argument(
+        "--pruned-budget",
+        type=float,
+        default=None,
+        help="time budget (s) for Ours-Pruned (default: 120s, or 5s with --quick)",
+    )
+    ap.add_argument(
+        "--full-budget",
+        type=float,
+        default=None,
+        help="time budget (s) for Ours-Full (default: 300s, or 10s with --quick)",
+    )
+    ap.add_argument(
+        "--relative-gap",
+        type=float,
+        default=0.01,
+        help="target relative optimality gap for certified variants",
     )
     ap.add_argument("--data-dir", type=Path, default=Path("data/pgo2d"))
     ap.add_argument("--out-dir", type=Path, default=Path("results/pgo2d"))
@@ -663,11 +739,11 @@ def main():
         help="fail instead of downloading missing dataset files",
     )
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for baselines")
-    ap.add_argument("--threads", type=int, default=0, help="OpenMP threads for Ours (0 = auto)")
+    ap.add_argument("--threads", type=int, default=0, help="worker threads for Ours (0 = auto)")
     ap.add_argument(
         "--quick",
         action="store_true",
-        help="fast check: INTEL and MITb at f in {0.0, 0.5} with 2 seeds",
+        help="fast check: all 6 datasets at f=0.5 (1 seed, 5s/10s certification budgets)",
     )
     ap.add_argument(
         "--paper",
@@ -688,10 +764,18 @@ def main():
     )
     args = ap.parse_args()
 
+    if args.methods is None:
+        methods = [m for m in ALL_METHODS if not (args.backend == "cycle" and m == "Ours-Pruned")]
+    else:
+        methods = list(args.methods)
+        if args.backend == "cycle" and "Ours-Pruned" in methods:
+            ap.error("--methods Ours-Pruned requires --backend progressive")
+
+    pruned_budget = args.pruned_budget if args.pruned_budget is not None else (5.0 if args.quick else 120.0)
+    full_budget = args.full_budget if args.full_budget is not None else (10.0 if args.quick else 300.0)
+
     if args.datasets is not None:
         datasets = args.datasets
-    elif args.quick:
-        datasets = ["INTEL", "MITb"]
     elif args.certification:
         datasets = [d for d in DATASETS if d != "CITY10000"]
     else:
@@ -717,6 +801,14 @@ def main():
         )
         return
 
+    _warmup_cuda(args.backend, args.device)
+    solve_kwargs = dict(
+        certification_backend=args.backend,
+        certification_device=args.device,
+        relative_gap_tolerance=args.relative_gap,
+        num_threads=args.threads,
+    )
+
     all_results = {}
     executor = ProcessPoolExecutor(args.jobs) if args.jobs > 1 else None
     try:
@@ -724,7 +816,7 @@ def main():
             if args.levels is not None:
                 levels = args.levels
             elif args.quick:
-                levels = [0.0, 0.5]
+                levels = [0.5]
             elif name == "CITY10000":
                 levels = CITY10000_DEFAULT_LEVELS
             else:
@@ -733,7 +825,7 @@ def main():
             if args.seeds is not None:
                 seeds = args.seeds
             elif args.quick:
-                seeds = 2
+                seeds = 1
             else:
                 seeds = PAPER_SEEDS[name]
 
@@ -741,18 +833,20 @@ def main():
                 name,
                 levels,
                 seeds,
-                args.methods,
+                methods,
                 args.data_dir,
                 args.out_dir,
                 allow_download=not args.no_download,
-                num_threads=args.threads,
+                solve_kwargs=solve_kwargs,
+                pruned_budget=pruned_budget,
+                full_budget=full_budget,
                 executor=executor,
             )
     finally:
         if executor is not None:
             executor.shutdown()
 
-    print_summary_table(all_results, args.methods, frac=0.5)
+    print_summary_table(all_results, methods, frac=0.5)
 
 
 if __name__ == "__main__":

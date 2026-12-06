@@ -263,14 +263,15 @@ certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 planar SLAM pose graphs from [Luca Carlone's MIT datasets page](https://lucacarlone.mit.edu/datasets/)
 (`INTEL`, `CSAIL`, `FR079`, `MITb`, `M3500`, `CITY10000`), corrupts a fraction
 *f* of loop-closure rotations with uniform outliers while keeping odometry
-edges clean, and compares **Ours** (and **Ours+skips**) against **ℓ₁-IRLS**,
-**Spectral**, **CEMP**, **CircReg**, **GNC**, and **Odometry**:
+edges clean, and compares **Ours-MRF**, **Ours-Pruned**, and **Ours-Full**
+against **ℓ₁-IRLS**, **Spectral**, **CEMP**, **CircReg**, **GNC**, and
+**Odometry**:
 
 ```bash
 # Download and verify all six pose graphs into data/pgo2d/
 python benchmarks/run_pgo.py --download-only
 
-# Fast end-to-end check (INTEL and MITb, f in {0, 0.5}, 2 seeds)
+# Fast end-to-end check across all six datasets at f = 0.5
 python benchmarks/run_pgo.py --quick --jobs 4
 
 # Full paper sweep across all six datasets (Tables 3, 8, 9, 10)
@@ -279,6 +280,12 @@ python benchmarks/run_pgo.py --paper --jobs 8
 # Native C++ cycle-BnB certification sweep across budgets
 python benchmarks/run_pgo.py --certification
 ```
+
+On the largest graphs (`M3500` and `CITY10000`, *N* > 2048), dense *O*(*N*²*K*)
+moment matrices exceed practical memory, so `Ours-Pruned` is skipped and
+`Ours-Full` automatically falls back to sparse native C++ `"cycle"`
+branch-and-bound. Pass `--pruned-budget` / `--full-budget` to override the
+certification budgets (defaults: 120 s / 300 s, or 5 s / 10 s under `--quick`).
 
 ### Certification benchmark
 

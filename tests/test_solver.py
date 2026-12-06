@@ -116,3 +116,14 @@ def test_default_progressive_certifies_when_torch_is_available():
     assert "progressive_ms" in full.timing
     assert full.certified
     assert np.median(rotation_errors_deg(full.angles, p.gt_angles)) < 2.0
+
+
+def test_progressive_large_graph_memory_guard(monkeypatch):
+    monkeypatch.setattr(pyoptrot1d, "_PROGRESSIVE_MAX_TABLE_BYTES", 1)
+    p = generate_problem(15, "sparse", noise_deg=2.0, outlier_ratio=0.4, seed=7)
+    with pytest.warns(RuntimeWarning, match="falling back to sparse native C\\+\\+ 'cycle'"):
+        res = pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, num_threads=2)
+    assert "progressive_ms" not in res.timing
+    assert res.certified
+    with pytest.raises(MemoryError, match="retained_only"):
+        pyoptrot1d.solve(p.num_nodes, p.edges, p.rel_angles, retained_only=True)

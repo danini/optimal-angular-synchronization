@@ -33,6 +33,12 @@ from ._core import solve_1d_rotation_averaging as _solve
 __version__ = "1.0.0"
 __all__ = ["Result", "solve", "certify_progressive", "solve_irls_only", "__version__"]
 
+# Progressive certification stores an N x N x K float64 coefficient table.
+# Above 2 GiB (N > 2048 at K = 64), dense moment matrices become impractical;
+# solve() falls back to sparse native C++ 'cycle' BnB (or raises MemoryError
+# for retained_only) instead of risking an OS out-of-memory kill.
+_PROGRESSIVE_MAX_TABLE_BYTES = 2 * 1024**3
+
 
 @dataclass
 class Result:
@@ -270,6 +276,24 @@ def solve(
         backend = "cycle"
 
     if backend == "progressive" and not skip_bnb:
+        dense_bytes = n * n * num_bins * 8
+        if dense_bytes > _PROGRESSIVE_MAX_TABLE_BYTES:
+            if retained_only:
+                raise MemoryError(
+                    f"retained_only progressive certification requires a "
+                    f"{dense_bytes / 1e9:.1f} GB dense N x N x K table for "
+                    f"N={n}, K={num_bins} (limit: {_PROGRESSIVE_MAX_TABLE_BYTES / 1e9:.1f} GB)"
+                )
+            warnings.warn(
+                f"graph size N={n}, K={num_bins} requires a {dense_bytes / 1e9:.1f} GB "
+                f"dense table for progressive certification; falling back to sparse "
+                f"native C++ 'cycle' branch-and-bound",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            backend = "cycle"
+
+    if backend == "progressive" and not skip_bnb:
         from ._core import refine_coarse_labels
 
         resolved_device = _resolve_device(certification_device)
@@ -389,6 +413,13 @@ def certify_progressive(
     if num_bins < 8 or num_bins & (num_bins - 1):
         raise ValueError(f"num_bins must be a power of two >= 8, got {num_bins}")
     n, pairs, angles = _prepare(num_nodes, edges, rel_angles)
+    dense_bytes = n * n * num_bins * 8
+    if dense_bytes > _PROGRESSIVE_MAX_TABLE_BYTES:
+        raise MemoryError(
+            f"progressive certification requires a {dense_bytes / 1e9:.1f} GB dense "
+            f"N x N x K table for N={n}, K={num_bins} "
+            f"(limit: {_PROGRESSIVE_MAX_TABLE_BYTES / 1e9:.1f} GB)"
+        )
     threshold = float(sigma_deg if inlier_threshold_deg is None else inlier_threshold_deg)
     native = _to_result(
         n,
